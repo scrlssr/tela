@@ -12,13 +12,25 @@ anyhow = "1"
 # Captura de tela (Windows, macOS, Linux/X11)
 xcap = "0.4"
 # Codificação/decodificação H.264 (compila o OpenH264 da Cisco a partir do código-fonte)
-openh264 = "0.6"
+openh264 = "0.9"
+# API de baixo nível do OpenH264, para codificar em várias fatias (vários núcleos)
+openh264-sys2 = { version = "0.9", default-features = false, features = ["source"] }
 # Interface gráfica
 eframe = "0.29"
+# Ícones SVG (Lucide)
+egui_extras = { version = "0.29", features = ["svg"] }
 # Áudio: captura/reprodução e compressão Opus (o opus compila a libopus; precisa de CMake)
 cpal = "0.15"
 opus = "0.3"
 bytes = "1"
+# Botões "Colar" (já vem junto com o eframe)
+arboard = "3"
+
+# Captura de tela pela GPU (DXGI Desktop Duplication); mesma versão usada pelo xcap
+[target.'cfg(windows)'.dependencies]
+# Necessário para o #[implement] (objetos COM próprios, como o aviso de ativação do áudio)
+windows-core = "0.60"
+windows = { version = "0.60", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_LibraryLoader", "Win32_Media_Audio", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Foundation", "Graphics", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11"] }
 
 [profile.release]
 opt-level = 3

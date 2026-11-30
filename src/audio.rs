@@ -10,6 +10,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use tokio::sync::broadcast;
 
+use crate::i18n::tr;
+
 /// O Opus trabalha a 48 kHz; o áudio do dispositivo é convertido para essa taxa.
 const OPUS_RATE: u32 = 48_000;
 /// 20 ms por pacote (por canal).
@@ -29,9 +31,9 @@ pub enum AudioSource {
 impl AudioSource {
     pub fn label(self) -> &'static str {
         match self {
-            AudioSource::System => "Som do computador",
-            AudioSource::Microphone => "Microfone",
-            AudioSource::Off => "Sem áudio",
+            AudioSource::System => tr("Computer sound", "Som do computador"),
+            AudioSource::Microphone => tr("Microphone", "Microfone"),
+            AudioSource::Off => tr("No audio", "Sem áudio"),
         }
     }
 
@@ -52,30 +54,59 @@ impl AudioSource {
 
 type StereoFrames = Vec<[f32; 2]>;
 
+/// Como o "Som do computador" está sendo capturado.
+#[derive(Clone, Copy, PartialEq)]
+pub enum CaptureKind {
+    /// Por programa: respeita o filtro de chat de voz / só o app compartilhado.
+    PerApp,
+    /// O PC inteiro (Windows antigo): o chat de voz pode vazar.
+    WholePc,
+    /// Microfone, ou sem áudio.
+    Other,
+}
+
 /// Captura áudio, codifica em Opus e publica no canal. Para quando `running` vira false.
 /// Bloqueia só até o dispositivo abrir (ou falhar).
+/// `target`: o que capturar no modo "Som do computador" (só no Windows).
 pub fn start_capture(
     source: AudioSource,
     running: Arc<AtomicBool>,
     tx: broadcast::Sender<Arc<Vec<u8>>>,
-) -> Result<()> {
+    #[cfg(windows)] target: crate::proc_audio::AudioTarget,
+) -> Result<CaptureKind> {
     if source == AudioSource::Off {
-        return Ok(());
+        return Ok(CaptureKind::Other);
     }
-    let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
+    let (init_tx, init_rx) = mpsc::channel::<Result<CaptureKind>>();
 
     // O Stream do cpal não pode mudar de thread: ele vive inteiro aqui dentro.
     std::thread::spawn(move || {
         let (pcm_tx, pcm_rx) = mpsc::sync_channel::<StereoFrames>(32);
-        let setup = open_capture(source, pcm_tx).and_then(|(stream, rate)| {
+        // Som do computador por programa, se o Windows suportar; senão, o PC inteiro.
+        #[cfg(windows)]
+        let per_app = source == AudioSource::System && crate::proc_audio::supported();
+        #[cfg(not(windows))]
+        let per_app = false;
+        let setup = if per_app {
+            #[cfg(windows)]
+            {
+                let running = running.clone();
+                std::thread::spawn(move || crate::proc_audio::run(target, running, pcm_tx));
+            }
+            Ok((None, OPUS_RATE, CaptureKind::PerApp))
+        } else {
+            let kind = if source == AudioSource::System { CaptureKind::WholePc } else { CaptureKind::Other };
+            open_capture(source, pcm_tx).map(|(stream, rate)| (Some(stream), rate, kind))
+        };
+        let setup = setup.and_then(|(stream, rate, kind)| {
             let mut opus = opus::Encoder::new(OPUS_RATE, opus::Channels::Stereo, opus::Application::Audio)?;
             opus.set_bitrate(opus::Bitrate::Bits(OPUS_BITRATE))?;
-            Ok((stream, rate, opus))
+            Ok((stream, rate, kind, opus))
         });
         let (_stream, rate, mut opus) = match setup {
-            Ok(ok) => {
-                let _ = init_tx.send(Ok(()));
-                ok
+            Ok((stream, rate, kind, opus)) => {
+                let _ = init_tx.send(Ok(kind));
+                (stream, rate, opus)
             }
             Err(e) => {
                 let _ = init_tx.send(Err(e));
@@ -112,7 +143,7 @@ pub fn start_capture(
 
     init_rx
         .recv()
-        .context("a thread de áudio terminou inesperadamente")?
+        .context(tr("the audio thread stopped unexpectedly", "a thread de áudio terminou inesperadamente"))?
 }
 
 fn open_capture(source: AudioSource, tx: mpsc::SyncSender<StereoFrames>) -> Result<(cpal::Stream, u32)> {
@@ -122,14 +153,14 @@ fn open_capture(source: AudioSource, tx: mpsc::SyncSender<StereoFrames>) -> Resu
         AudioSource::System => {
             let device = host
                 .default_output_device()
-                .context("nenhuma saída de áudio encontrada")?;
+                .context(tr("no audio output found", "nenhuma saída de áudio encontrada"))?;
             let config = device.default_output_config()?;
             (device, config)
         }
         _ => {
             let device = host
                 .default_input_device()
-                .context("nenhum microfone encontrado")?;
+                .context(tr("no microphone found", "nenhum microfone encontrado"))?;
             let config = device.default_input_config()?;
             (device, config)
         }
@@ -144,7 +175,7 @@ fn open_capture(source: AudioSource, tx: mpsc::SyncSender<StereoFrames>) -> Resu
         SampleFormat::F32 => build_input::<f32>(&device, &config, channels, tx)?,
         SampleFormat::I16 => build_input::<i16>(&device, &config, channels, tx)?,
         SampleFormat::U16 => build_input::<u16>(&device, &config, channels, tx)?,
-        other => bail!("formato de áudio não suportado: {other:?}"),
+        other => bail!("{}{other:?}", tr("unsupported audio format: ", "formato de áudio não suportado: ")),
     };
     stream.play()?;
     Ok((stream, rate))
@@ -242,14 +273,15 @@ pub fn start_player(volume: Arc<AtomicU32>) -> Result<mpsc::SyncSender<Vec<u8>>>
             // Se acumulou demais (rede engasgou), descarta o mais antigo, em frames inteiros.
             if ring.len() > max_samples {
                 let excess = (ring.len() - max_samples).div_ceil(channels) * channels;
-                ring.drain(..excess.min(ring.len()));
+                let n = excess.min(ring.len());
+                ring.drain(..n);
             }
         }
     });
 
     init_rx
         .recv()
-        .context("a thread de áudio terminou inesperadamente")??;
+        .context(tr("the audio thread stopped unexpectedly", "a thread de áudio terminou inesperadamente"))??;
     Ok(tx)
 }
 
@@ -259,7 +291,7 @@ fn open_output(
 ) -> Result<(cpal::Stream, u32, usize)> {
     let device = cpal::default_host()
         .default_output_device()
-        .context("nenhuma saída de áudio encontrada")?;
+        .context(tr("no audio output found", "nenhuma saída de áudio encontrada"))?;
     let config = device.default_output_config()?;
     let rate = config.sample_rate().0;
     let channels = config.channels() as usize;
@@ -270,7 +302,7 @@ fn open_output(
         SampleFormat::F32 => build_output::<f32>(&device, &config, ring, volume)?,
         SampleFormat::I16 => build_output::<i16>(&device, &config, ring, volume)?,
         SampleFormat::U16 => build_output::<u16>(&device, &config, ring, volume)?,
-        other => bail!("formato de áudio não suportado: {other:?}"),
+        other => bail!("{}{other:?}", tr("unsupported audio format: ", "formato de áudio não suportado: ")),
     };
     stream.play()?;
     Ok((stream, rate, channels))

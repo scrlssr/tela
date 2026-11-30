@@ -7,29 +7,75 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // sem console no Windows (release)
 
 mod audio;
+#[cfg(windows)]
+mod dxgi;
+mod encoder;
+mod i18n;
+#[cfg(windows)]
+mod mf;
+#[cfg(windows)]
+mod proc_audio;
 mod net;
+mod ui;
+#[cfg(windows)]
+mod wgc;
 mod video;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use eframe::egui;
+use eframe::egui::{self, Align2, Color32, FontId, RichText, Rounding, Sense, Stroke, Vec2};
 use iroh::{Endpoint, NodeId};
 
 use audio::AudioSource;
 use net::ShareState;
+use ui::theme::*;
+use ui::{avatar, card, pill, segmented, side_label, Button, Icon, Size, Variant};
+use i18n::{tr, Lang};
+use video::ScreenInfo;
 
 fn main() -> eframe::Result<()> {
+    i18n::load(); // idioma salvo (inglês na primeira vez)
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("tela")
-            .with_inner_size([1000.0, 720.0])
-            .with_min_inner_size([680.0, 480.0]),
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([860.0, 540.0])
+            .with_icon(Arc::new(app_icon())),
         ..Default::default()
     };
     eframe::run_native("tela", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// Ícone da janela, desenhado aqui mesmo: quadrado arredondado azul com um "t" branco
+/// (o mesmo logo da barra lateral).
+fn app_icon() -> egui::IconData {
+    const S: usize = 64;
+    let mut rgba = vec![0u8; S * S * 4];
+    let inside_rounded = |x: f32, y: f32| {
+        let r = 15.0;
+        let cx = x.clamp(r, S as f32 - r);
+        let cy = y.clamp(r, S as f32 - r);
+        (x - cx).powi(2) + (y - cy).powi(2) <= r * r
+    };
+    let in_t = |x: usize, y: usize| {
+        (28..37).contains(&x) && (12..50).contains(&y) // haste
+            || (19..46).contains(&x) && (22..30).contains(&y) // travessa
+            || (28..45).contains(&x) && (44..51).contains(&y) // pé
+    };
+    for y in 0..S {
+        for x in 0..S {
+            let i = (y * S + x) * 4;
+            if inside_rounded(x as f32 + 0.5, y as f32 + 0.5) {
+                let c = if in_t(x, y) { [255, 255, 255] } else { [88, 130, 255] };
+                rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+    }
+    egui::IconData { rgba, width: S as u32, height: S as u32 }
 }
 
 // ───────────────────────────── eventos ─────────────────────────────
@@ -39,9 +85,28 @@ pub enum Event {
     Ready(Endpoint),
     Fatal(String),
     Status(String),
+    /// IDs completos de quem está assistindo agora.
     Viewers(Vec<String>),
-    Frame { w: usize, h: usize, rgb: Vec<u8> },
+    /// Frame decodificado, já no formato da textura.
+    Frame(egui::ColorImage),
     Ended(Option<String>),
+    Screens(Result<Vec<ScreenInfo>, String>),
+    /// Janelas abertas que dá para compartilhar sozinhas.
+    Windows(Result<Vec<video::WindowInfo>, String>),
+    /// Programas para o filtro de chat de voz.
+    Processes(Vec<ProcRow>),
+    /// Tipo de conexão com quem transmite, e a latência em ms.
+    Link(LinkKind, Option<u128>),
+    /// Codificador em uso e bitrate atual (quem transmite).
+    ShareInfo(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum LinkKind {
+    Direct,
+    Mixed,
+    Relay,
+    Unknown,
 }
 
 /// Envia eventos para a interface e pede para ela redesenhar.
@@ -61,6 +126,18 @@ impl Notifier {
     }
 }
 
+/// "abcd1234…wxyz": curto o bastante para reconhecer, sem ocupar a tela toda.
+fn short(id: &str) -> String {
+    if id.len() <= 14 {
+        return id.to_string();
+    }
+    format!("{}…{}", &id[..8], &id[id.len() - 4..])
+}
+
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
 // ───────────────────────────── estado ─────────────────────────────
 
 #[derive(Clone, Copy, PartialEq)]
@@ -76,6 +153,32 @@ enum Mode {
     Watching,
 }
 
+const THUMB: Vec2 = egui::vec2(208.0, 117.0);
+
+/// Janela de um app, para o modo "compartilhar app".
+struct WinTile {
+    id: u32,
+    pid: u32,
+    app: String,
+    title: String,
+    thumb: Option<egui::TextureHandle>,
+}
+
+/// Linha do filtro de chat de voz.
+pub struct ProcRow {
+    name: String,
+    /// Tem sessão de áudio agora.
+    audio: bool,
+}
+
+struct Screen {
+    id: u32,
+    width: u32,
+    height: u32,
+    primary: bool,
+    thumb: Option<egui::TextureHandle>,
+}
+
 struct App {
     rt: tokio::runtime::Runtime,
     notifier: Notifier,
@@ -83,15 +186,38 @@ struct App {
     endpoint: Option<Endpoint>,
     my_id: String,
     status: String,
+    status_error: bool,
+    copied_at: Option<Instant>,
     tab: Tab,
     mode: Mode,
     session: Option<tokio::task::JoinHandle<()>>,
 
-    // compartilhar
-    allowlist_text: String,
+    // transmitir
+    allowed: Vec<NodeId>,
+    add_input: String,
+    add_error: Option<String>,
     audio_source: AudioSource,
     share_state: Arc<ShareState>,
-    viewers: Vec<String>,
+    viewers: HashSet<String>,
+    screens: Vec<Screen>,
+    screens_loading: bool,
+    screens_error: Option<String>,
+    selected_screen: Option<u32>,
+    /// Compartilhar um app (true) ou a tela inteira (false).
+    share_app: bool,
+    windows: Vec<WinTile>,
+    windows_loading: bool,
+    /// Janela escolhida: (id, pid).
+    selected_window: Option<(u32, u32)>,
+    /// Filtro de chat de voz: janela aberta, programas listados e busca.
+    filter_open: bool,
+    processes: Vec<ProcRow>,
+    processes_loading: bool,
+    filter_search: String,
+    share_info: String,
+    /// Qualidade escolhida: índice em video::RESOLUTIONS e fps.
+    res_choice: u32,
+    fps_choice: u32,
 
     // assistir
     peer_input: String,
@@ -99,25 +225,17 @@ struct App {
     volume_ui: f32,
     muted: bool,
     texture: Option<egui::TextureHandle>,
-}
-
-/// Lê um ID por linha. Devolve os válidos e quantas linhas não eram IDs.
-fn parse_allowlist(text: &str) -> (HashSet<NodeId>, usize) {
-    let mut ids = HashSet::new();
-    let mut invalid = 0;
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        match line.parse::<NodeId>() {
-            Ok(id) => {
-                ids.insert(id);
-            }
-            Err(_) => invalid += 1,
-        }
-    }
-    (ids, invalid)
+    fullscreen: bool,
+    frame_times: VecDeque<Instant>,
+    link: Option<(LinkKind, Option<u128>)>,
+    /// Espectador: mostrar em tamanho real (1 pixel da transmissão = 1 pixel da tela).
+    actual_size: bool,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
+        ui::apply_theme(&cc.egui_ctx);
+
         let rt = tokio::runtime::Runtime::new().expect("falha ao iniciar o runtime tokio");
         let (tx, events) = mpsc::channel();
         let notifier = Notifier {
@@ -130,56 +248,220 @@ impl App {
         rt.spawn(async move {
             match net::make_endpoint().await {
                 Ok(endpoint) => n.emit(Event::Ready(endpoint)),
-                Err(e) => n.emit(Event::Fatal(format!("Erro ao iniciar a rede: {e:#}"))),
+                Err(e) => n.emit(Event::Fatal(format!("{}{e:#}", tr("Network error: ", "Erro ao iniciar a rede: ")))),
             }
         });
 
-        Self {
+        let mut app = Self {
             rt,
             notifier,
             events,
             endpoint: None,
             my_id: String::new(),
-            status: "Gerando sua identidade...".into(),
+            status: tr("Connecting to the network...", "Conectando à rede...").into(),
+            status_error: false,
+            copied_at: None,
             tab: Tab::Share,
             mode: Mode::Idle,
             session: None,
-            allowlist_text: String::new(),
+            allowed: Vec::new(),
+            add_input: String::new(),
+            add_error: None,
             audio_source: AudioSource::default_choice(),
             share_state: Arc::new(ShareState::default()),
-            viewers: Vec::new(),
+            viewers: HashSet::new(),
+            screens: Vec::new(),
+            screens_loading: false,
+            screens_error: None,
+            selected_screen: None,
+            share_app: false,
+            windows: Vec::new(),
+            windows_loading: false,
+            selected_window: None,
+            filter_open: false,
+            processes: Vec::new(),
+            processes_loading: false,
+            filter_search: String::new(),
+            share_info: String::new(),
+            res_choice: 1, // 1080p
+            fps_choice: 30,
             peer_input: String::new(),
             volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             volume_ui: 1.0,
             muted: false,
             texture: None,
+            fullscreen: false,
+            frame_times: VecDeque::new(),
+            link: None,
+            actual_size: false,
+        };
+        app.load_screens();
+        #[cfg(windows)]
+        {
+            *app.share_state.audio_filter.lock().unwrap() = proc_audio::load_filter();
+        }
+        app
+    }
+
+    fn load_windows(&mut self) {
+        self.windows_loading = true;
+        let n = self.notifier.clone();
+        self.rt.spawn_blocking(move || {
+            n.emit(Event::Windows(video::list_windows().map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// Lista os programas para o filtro de chat de voz (os que têm som ou janela).
+    fn load_processes(&mut self) {
+        self.processes_loading = true;
+        let n = self.notifier.clone();
+        self.rt.spawn_blocking(move || {
+            #[cfg(windows)]
+            let rows = {
+                let window_pids: HashSet<u32> =
+                    xcap::Window::all().unwrap_or_default().iter().filter_map(|w| w.pid().ok()).collect();
+                proc_audio::list_processes(&window_pids)
+                    .into_iter()
+                    .map(|p| ProcRow { name: p.name, audio: p.audio })
+                    .collect()
+            };
+            #[cfg(not(windows))]
+            let rows = Vec::new();
+            n.emit(Event::Processes(rows));
+        });
+    }
+
+    /// Liga/desliga um programa no filtro de chat de voz e salva (vale na hora, ao vivo também).
+    fn toggle_filter(&mut self, name: &str) {
+        let mut filter = self.share_state.audio_filter.lock().unwrap();
+        if let Some(i) = filter.iter().position(|n| n == name) {
+            filter.remove(i);
+        } else {
+            filter.push(name.to_string());
+        }
+        #[cfg(windows)]
+        proc_audio::save_filter(&filter);
+    }
+
+    /// Atualiza o que está sendo transmitido (tela inteira ou o app escolhido).
+    fn apply_target(&self) {
+        let (window, pid) = match (self.share_app, self.selected_window) {
+            (true, Some((id, pid))) => (id, pid),
+            _ => (0, 0),
+        };
+        self.share_state.window.store(window, Ordering::Relaxed);
+        self.share_state.window_pid.store(pid, Ordering::Relaxed);
+    }
+
+    fn set_share_app(&mut self, app: bool) {
+        self.share_app = app;
+        if app && self.windows.is_empty() && !self.windows_loading {
+            self.load_windows();
+        }
+        self.apply_target();
+    }
+
+    fn select_window(&mut self, id: u32, pid: u32) {
+        self.selected_window = Some((id, pid));
+        self.apply_target();
+    }
+
+    /// Pronto para transmitir: tela escolhida, ou app escolhido no modo app.
+    fn target_ready(&self) -> bool {
+        if self.share_app { self.selected_window.is_some() } else { self.selected_screen.is_some() }
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, error: bool) {
+        self.status = text.into();
+        self.status_error = error;
+    }
+
+    fn copy_my_id(&mut self, ctx: &egui::Context) {
+        ctx.copy_text(self.my_id.clone());
+        self.copied_at = Some(Instant::now());
+        ctx.request_repaint_after(Duration::from_secs(2));
+    }
+
+    fn just_copied(&self) -> bool {
+        self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+    }
+
+    fn load_screens(&mut self) {
+        self.screens_loading = true;
+        let n = self.notifier.clone();
+        self.rt.spawn_blocking(move || {
+            n.emit(Event::Screens(video::list_screens().map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    fn select_screen(&mut self, id: u32) {
+        self.selected_screen = Some(id);
+        // Durante a transmissão a troca vale na hora.
+        self.share_state.screen.store(id, Ordering::Relaxed);
+    }
+
+    /// Adiciona os IDs digitados/colados (aceita vários de uma vez).
+    fn add_viewers(&mut self) {
+        self.add_error = None;
+        let mut invalid = 0;
+        for token in self.add_input.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+            if token.is_empty() {
+                continue;
+            }
+            if token == self.my_id {
+                self.add_error = Some(tr("That's your own ID. Paste the ID of the person who will watch.", "Esse é o seu próprio ID. Cole o ID da pessoa que vai assistir.").into());
+                continue;
+            }
+            match token.parse::<NodeId>() {
+                Ok(id) if !self.allowed.contains(&id) => self.allowed.push(id),
+                Ok(_) => {}
+                Err(_) => invalid += 1,
+            }
+        }
+        if invalid > 0 {
+            self.add_error = Some(tr("Invalid ID. Make sure you copied the whole ID.", "ID inválido. Confira se copiou o ID inteiro.").into());
+        } else if self.add_error.is_none() {
+            self.add_input.clear();
+        }
+        self.sync_allowed();
+    }
+
+    fn sync_allowed(&self) {
+        if self.mode == Mode::Sharing {
+            // Quem foi removido cai na hora.
+            self.share_state.set_allowed(self.allowed.iter().copied().collect());
         }
     }
 
-    fn start_share(&mut self, ids: HashSet<NodeId>) {
+    fn start_share(&mut self) {
         let Some(endpoint) = self.endpoint.clone() else {
             return;
         };
-        self.share_state.set_allowed(ids);
+        if let Some(id) = self.selected_screen {
+            self.share_state.screen.store(id, Ordering::Relaxed);
+        }
+        self.apply_target();
+        self.share_state.res.store(self.res_choice, Ordering::Relaxed);
+        self.share_state.fps.store(self.fps_choice, Ordering::Relaxed);
+        self.share_state.set_allowed(self.allowed.iter().copied().collect());
         let (state, source, n) = (self.share_state.clone(), self.audio_source, self.notifier.clone());
         self.session = Some(self.rt.spawn(async move {
             let result = net::share(endpoint, state, source, n.clone()).await;
             n.emit(Event::Ended(result.err().map(|e| format!("{e:#}"))));
         }));
         self.viewers.clear();
+        self.share_info.clear();
         self.mode = Mode::Sharing;
-        self.status = "Iniciando captura...".into();
+        self.set_status(tr("Starting capture...", "Iniciando captura..."), false);
     }
 
     fn start_watch(&mut self) {
-        let input = self.peer_input.trim();
+        let input = self.peer_input.trim().to_string();
         if input == self.my_id {
-            self.status = "Esse é o seu próprio ID. Cole o ID de quem vai transmitir.".into();
-            return;
+            return self.set_status(tr("That's your own ID. Paste the ID of the person sharing.", "Esse é o seu próprio ID. Cole o ID de quem vai transmitir."), true);
         }
         let Ok(sharer) = input.parse::<NodeId>() else {
-            self.status = "ID inválido. Confira se copiou o ID inteiro.".into();
-            return;
+            return self.set_status(tr("Invalid ID. Make sure you copied the whole ID.", "ID inválido. Confira se copiou o ID inteiro."), true);
         };
         let Some(endpoint) = self.endpoint.clone() else {
             return;
@@ -189,26 +471,35 @@ impl App {
             let result = net::watch(endpoint, sharer, volume, n.clone()).await;
             n.emit(Event::Ended(result.err().map(|e| format!("{e:#}"))));
         }));
+        self.frame_times.clear();
+        self.link = None;
         self.mode = Mode::Watching;
     }
 
     fn stop(&mut self) {
-        self.end_session("Parado.".into());
+        self.end_session(tr("Session ended.", "Sessão encerrada.").into(), false);
     }
 
-    fn end_session(&mut self, status: String) {
+    fn end_session(&mut self, status: String, error: bool) {
         if let Some(session) = self.session.take() {
             session.abort(); // derruba conexões; captura, encoder e áudio param sozinhos
         }
         self.mode = Mode::Idle;
         self.texture = None;
         self.viewers.clear();
-        self.status = status;
+        self.link = None;
+        self.fullscreen = false;
+        self.set_status(status, error);
     }
 
     fn apply_volume(&self) {
         let value = if self.muted { 0.0 } else { self.volume_ui };
         self.volume.store(value.to_bits(), Ordering::Relaxed);
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
     fn handle_events(&mut self, ctx: &egui::Context) {
@@ -218,206 +509,962 @@ impl App {
                 Event::Ready(endpoint) => {
                     self.my_id = endpoint.node_id().to_string();
                     self.endpoint = Some(endpoint);
-                    self.status = "Pronto. Troque IDs com quem vai participar.".into();
+                    self.set_status("Online", false);
                 }
-                Event::Fatal(e) => self.status = e,
-                Event::Status(s) if self.mode != Mode::Idle => self.status = s,
-                Event::Viewers(list) if self.mode == Mode::Sharing => self.viewers = list,
-                // só o frame mais recente importa
-                Event::Frame { w, h, rgb } if self.mode == Mode::Watching => latest_frame = Some((w, h, rgb)),
-                Event::Ended(error) if self.mode != Mode::Idle => self.end_session(match error {
-                    Some(e) => format!("Erro: {e}"),
-                    None => "Sessão encerrada.".into(),
-                }),
+                Event::Fatal(e) => self.set_status(e, true),
+                Event::Status(s) if self.mode != Mode::Idle => self.set_status(s, false),
+                Event::Viewers(list) if self.mode == Mode::Sharing => self.viewers = list.into_iter().collect(),
+                Event::Frame(image) if self.mode == Mode::Watching => {
+                    self.frame_times.push_back(Instant::now());
+                    latest_frame = Some(image); // só o frame mais recente importa
+                }
+                Event::Link(kind, latency) if self.mode == Mode::Watching => self.link = Some((kind, latency)),
+                Event::Ended(error) if self.mode != Mode::Idle => {
+                    if self.fullscreen {
+                        self.set_fullscreen(ctx, false);
+                    }
+                    match error {
+                        Some(e) => self.end_session(format!("{}{e}", tr("Error: ", "Erro: ")), true),
+                        None => self.end_session(tr("Session ended.", "Sessão encerrada.").into(), false),
+                    }
+                }
+                Event::ShareInfo(info) if self.mode == Mode::Sharing => self.share_info = info,
+                Event::Screens(result) => self.on_screens(ctx, result),
+                Event::Windows(result) => self.on_windows(ctx, result),
+                Event::Processes(rows) => {
+                    self.processes = rows;
+                    self.processes_loading = false;
+                }
                 _ => {} // eventos atrasados de uma sessão que já acabou
             }
         }
 
-        if let Some((w, h, rgb)) = latest_frame {
-            let image = egui::ColorImage::from_rgb([w, h], &rgb);
+        if let Some(image) = latest_frame {
+            // Mipmaps: quando a janela é menor que a transmissão, a redução fica suave
+            // em vez de "picotar" as letras.
+            let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
             match &mut self.texture {
-                Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                Some(texture) => texture.set(image, options),
                 None => {
-                    self.texture = Some(ctx.load_texture("tela", image, egui::TextureOptions::LINEAR));
-                    self.status = "Recebendo a transmissão.".into();
+                    self.texture = Some(ctx.load_texture("tela", image, options));
+                    self.set_status(tr("Watching", "Assistindo"), false);
                 }
             }
         }
-    }
-
-    // ───────────────────────────── telas ─────────────────────────────
-
-    fn id_row(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Seu ID:");
-            if self.my_id.is_empty() {
-                ui.spinner();
-            } else {
-                ui.monospace(&self.my_id);
-                if ui.button("Copiar").clicked() {
-                    ui.ctx().copy_text(self.my_id.clone());
-                    self.status = "ID copiado.".into();
-                }
-            }
-        });
-    }
-
-    fn share_controls(&mut self, ui: &mut egui::Ui) {
-        ui.label("IDs autorizados a assistir (um por linha):");
-        let response = ui.add(
-            egui::TextEdit::multiline(&mut self.allowlist_text)
-                .font(egui::TextStyle::Monospace)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text("cole aqui os IDs dos espectadores"),
-        );
-        let (ids, invalid) = parse_allowlist(&self.allowlist_text);
-        // A lista pode ser editada ao vivo: quem é removido cai na hora.
-        if response.changed() && self.mode == Mode::Sharing {
-            self.share_state.set_allowed(ids.clone());
+        // FPS: frames recebidos no último segundo.
+        while self.frame_times.front().is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.frame_times.pop_front();
         }
+    }
 
-        ui.horizontal(|ui| {
-            ui.label(format!("{} ID(s) válido(s)", ids.len()));
-            if invalid > 0 {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("· {invalid} linha(s) inválida(s)"),
-                );
-            }
-            ui.separator();
-            ui.label("Áudio:");
-            ui.add_enabled_ui(self.mode == Mode::Idle, |ui| {
-                egui::ComboBox::new("fonte_audio", "")
-                    .selected_text(self.audio_source.label())
-                    .show_ui(ui, |ui| {
-                        for source in AudioSource::available() {
-                            ui.selectable_value(&mut self.audio_source, *source, source.label());
+    fn on_windows(&mut self, ctx: &egui::Context, result: Result<Vec<video::WindowInfo>, String>) {
+        self.windows_loading = false;
+        match result {
+            Ok(list) => {
+                self.windows = list
+                    .into_iter()
+                    .map(|w| WinTile {
+                        id: w.id,
+                        pid: w.pid,
+                        app: w.app,
+                        title: w.title,
+                        thumb: w.thumb.map(|(tw, th, rgba)| {
+                            let image = egui::ColorImage::from_rgba_unmultiplied([tw, th], &rgba);
+                            ctx.load_texture(format!("janela-{}", w.id), image, egui::TextureOptions::LINEAR)
+                        }),
+                    })
+                    .collect();
+                // A janela escolhida sumiu da lista (foi fechada): desmarca, fora da transmissão.
+                if self.mode != Mode::Sharing {
+                    if let Some((id, _)) = self.selected_window {
+                        if !self.windows.iter().any(|w| w.id == id) {
+                            self.selected_window = None;
+                            self.apply_target();
                         }
-                    });
-            });
-        });
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| match self.mode {
-            Mode::Idle => {
-                let ready = self.endpoint.is_some() && !ids.is_empty();
-                if ui
-                    .add_enabled(ready, egui::Button::new("Iniciar transmissão"))
-                    .clicked()
-                {
-                    self.start_share(ids);
-                }
-            }
-            Mode::Sharing => {
-                if ui.button("Parar").clicked() {
-                    self.stop();
-                }
-                ui.separator();
-                if self.viewers.is_empty() {
-                    ui.label("Ninguém assistindo ainda.");
-                } else {
-                    ui.label(format!(
-                        "Assistindo ({}): {}",
-                        self.viewers.len(),
-                        self.viewers.join(", ")
-                    ));
-                }
-            }
-            Mode::Watching => {}
-        });
-    }
-
-    fn watch_controls(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("ID de quem transmite:");
-            ui.add_enabled(
-                self.mode == Mode::Idle,
-                egui::TextEdit::singleline(&mut self.peer_input)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(480.0)
-                    .hint_text("cole aqui o ID recebido"),
-            );
-        });
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            match self.mode {
-                Mode::Idle => {
-                    let ready = self.endpoint.is_some() && !self.peer_input.trim().is_empty();
-                    if ui.add_enabled(ready, egui::Button::new("Assistir")).clicked() {
-                        self.start_watch();
                     }
                 }
-                Mode::Watching => {
-                    if ui.button("Parar").clicked() {
+            }
+            Err(e) => self.screens_error = Some(format!("{}{e}", tr("Couldn't list apps: ", "Não foi possível listar os apps: "))),
+        }
+    }
+
+    fn on_screens(&mut self, ctx: &egui::Context, result: Result<Vec<ScreenInfo>, String>) {
+        self.screens_loading = false;
+        match result {
+            Ok(list) => {
+                self.screens_error = None;
+                self.screens = list
+                    .into_iter()
+                    .map(|s| Screen {
+                        id: s.id,
+                        width: s.width,
+                        height: s.height,
+                        primary: s.primary,
+                        thumb: s.thumb.map(|(w, h, rgba)| {
+                            let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                            ctx.load_texture(format!("miniatura-{}", s.id), image, egui::TextureOptions::LINEAR)
+                        }),
+                    })
+                    .collect();
+                // Mantém a escolha se a tela ainda existe; senão, a principal.
+                let keep = self.selected_screen.filter(|id| self.screens.iter().any(|s| s.id == *id));
+                let pick = keep
+                    .or_else(|| self.screens.iter().find(|s| s.primary).map(|s| s.id))
+                    .or_else(|| self.screens.first().map(|s| s.id));
+                if let Some(id) = pick {
+                    self.select_screen(id);
+                }
+            }
+            Err(e) => self.screens_error = Some(format!("{}{e}", tr("Couldn't list screens: ", "Não foi possível listar as telas: "))),
+        }
+    }
+
+    // ───────────────────────────── barra lateral ─────────────────────────────
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        // Painel do usuário, fixo embaixo (seu avatar, ID e botão de copiar).
+        egui::TopBottomPanel::bottom("usuario")
+            .frame(egui::Frame::none().fill(BG_DEEP).inner_margin(egui::Margin::symmetric(12.0, 10.0)))
+            .show_separator_line(false)
+            .show_inside(ui, |ui| self.user_panel(ui));
+
+        // Idioma, logo acima do painel do usuário.
+        egui::TopBottomPanel::bottom("idioma")
+            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 10.0)))
+            .show_separator_line(false)
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("Language", "Idioma")).size(12.5).color(FAINT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut lang = i18n::lang();
+                        let options = [(Lang::Pt, "PT".to_string()), (Lang::En, "EN".to_string())];
+                        if segmented(ui, &mut lang, &options) {
+                            i18n::set_lang(lang);
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 14.0)))
+            .show_inside(ui, |ui| {
+                // Marca
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                    ui.painter().rect_filled(rect, Rounding::same(10.0), ACCENT);
+                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "t", FontId::proportional(20.0), Color32::WHITE);
+                    ui.label(RichText::new("tela").size(17.0).strong().color(TEXT));
+                });
+                ui.add_space(14.0);
+
+                side_label(ui, tr("Navigation", "Navegação"));
+                let live = self.mode == Mode::Sharing;
+                let watching = self.mode == Mode::Watching;
+                if self.nav_item(ui, Icon::Monitor, tr("Share screen", "Transmitir tela"), Tab::Share, live.then_some((tr("LIVE", "AO VIVO"), RED))) {
+                    self.tab = Tab::Share;
+                }
+                if self.nav_item(ui, Icon::Eye, tr("Watch", "Assistir"), Tab::Watch, watching.then_some((tr("CONNECTED", "CONECTADO"), GREEN))) {
+                    self.tab = Tab::Watch;
+                }
+
+                ui.add_space(12.0);
+                match self.tab {
+                    Tab::Share => self.member_list(ui),
+                    Tab::Watch => self.connection_info(ui),
+                }
+            });
+    }
+
+    /// Item de navegação: ícone + nome, destaque quando selecionado.
+    fn nav_item(&self, ui: &mut egui::Ui, icon: Icon, label: &str, tab: Tab, badge: Option<(&str, Color32)>) -> bool {
+        let selected = self.tab == tab;
+        // Durante uma sessão não dá para trocar de aba.
+        let enabled = self.mode == Mode::Idle || selected;
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), Sense::click());
+        let fill = if selected {
+            BG_ACTIVE
+        } else if response.hovered() && enabled {
+            BG_HOVER
+        } else {
+            Color32::TRANSPARENT
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, Rounding::same(8.0), fill);
+        if selected {
+            let bar = egui::Rect::from_min_size(rect.left_top() + egui::vec2(0.0, 9.0), egui::vec2(3.0, 20.0));
+            p.rect_filled(bar, Rounding::same(2.0), ACCENT);
+        }
+        let color = if selected { Color32::WHITE } else if enabled { MUTED } else { FAINT };
+        p.text(rect.left_center() + egui::vec2(42.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(14.5), color);
+        icon.paint(ui, egui::Rect::from_center_size(rect.left_center() + egui::vec2(24.0, 0.0), Vec2::splat(17.0)), color);
+        if let Some((text, badge_color)) = badge {
+            let p = ui.painter();
+            let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(10.0), Color32::WHITE);
+            let size = galley.size() + egui::vec2(10.0, 5.0);
+            let pr = egui::Rect::from_min_size(rect.right_center() - egui::vec2(size.x + 8.0, size.y / 2.0), size);
+            p.rect_filled(pr, Rounding::same(size.y / 2.0), badge_color);
+            p.galley(pr.center() - galley.size() / 2.0, galley, Color32::WHITE);
+        }
+        let response = if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response };
+        enabled && response.clicked()
+    }
+
+    /// Lista de espectadores, no estilo "membros": avatar, ID e status.
+    fn member_list(&mut self, ui: &mut egui::Ui) {
+        let online = self.allowed.iter().filter(|id| self.viewers.contains(&id.to_string())).count();
+        side_label(ui, &format!("{} {online}/{}", tr("Viewers", "Espectadores"), self.allowed.len()));
+        if self.allowed.is_empty() {
+            return;
+        }
+        let mut remove = None;
+        egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+            for (i, id) in self.allowed.iter().enumerate() {
+                let full = id.to_string();
+                let connected = self.viewers.contains(&full);
+                let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), Sense::hover());
+                if row.hovered() {
+                    ui.painter().rect_filled(rect, Rounding::same(8.0), BG_HOVER);
+                }
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                let status = if connected { GREEN } else { FAINT };
+                let ring = if row.hovered() { BG_HOVER } else { BG_SIDE };
+                avatar(&mut child, &full, 32.0, (self.mode == Mode::Sharing).then_some(status), ring);
+                child.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let name = RichText::new(short(&full)).size(13.5).color(if connected { TEXT } else { MUTED });
+                    ui.label(name).on_hover_text(&full);
+                    let sub = match (self.mode == Mode::Sharing, connected) {
+                        (true, true) => RichText::new(tr("watching", "assistindo")).size(11.5).color(GREEN),
+                        (true, false) => RichText::new(tr("waiting", "aguardando")).size(11.5).color(FAINT),
+                        _ => RichText::new(tr("invited", "convidado")).size(11.5).color(FAINT),
+                    };
+                    ui.label(sub);
+                });
+                if row.hovered() || child.ui_contains_pointer() {
+                    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let tip = if connected { tr("Remove and disconnect now", "Remover e desconectar agora") } else { tr("Remove from list", "Remover da lista") };
+                        if Button::icon_only(Icon::Close).ghost().size(Size::Small).tooltip(tip).show(ui).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+            }
+        });
+        if let Some(i) = remove {
+            self.allowed.remove(i);
+            self.sync_allowed();
+        }
+    }
+
+    fn connection_info(&self, ui: &mut egui::Ui) {
+        side_label(ui, tr("Connection", "Conexão"));
+        if self.mode != Mode::Watching {
+            ui.label(RichText::new(tr("You're not watching anyone yet.", "Você ainda não está assistindo ninguém.")).size(12.5).color(FAINT));
+            return;
+        }
+        let row = |ui: &mut egui::Ui, k: &str, v: String, color: Color32| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(k).size(12.5).color(FAINT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(v).size(12.5).color(color));
+                });
+            });
+        };
+        if let Some((kind, latency)) = self.link {
+            let (text, color) = link_label(kind);
+            row(ui, tr("Route", "Rota"), text.to_string(), color);
+            if let Some(ms) = latency {
+                row(ui, tr("Latency", "Latência"), format!("{ms} ms"), TEXT);
+            }
+        }
+        if let Some(texture) = &self.texture {
+            let [w, h] = texture.size();
+            row(ui, tr("Resolution", "Resolução"), format!("{w}×{h}"), TEXT);
+            row(ui, tr("Frame rate", "Quadros"), format!("{} FPS", self.frame_times.len()), TEXT);
+        }
+        if matches!(self.link, Some((LinkKind::Relay, _))) {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(tr("No direct connection (firewall or router): data goes through a server, which can lower the FPS.", "Sem conexão direta (firewall ou roteador): os dados passam por um servidor, o que pode baixar o FPS."))
+                    .size(11.5)
+                    .color(AMBER),
+            );
+        }
+    }
+
+    fn user_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if self.my_id.is_empty() {
+                ui.spinner();
+                ui.label(RichText::new(tr("Connecting...", "Conectando...")).color(MUTED));
+                return;
+            }
+            let id = self.my_id.clone();
+            let status = if self.status_error { RED } else { GREEN };
+            avatar(ui, &id, 36.0, Some(status), BG_DEEP);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new(tr("You", "Você")).size(14.0).strong().color(TEXT));
+                ui.label(RichText::new(short(&id)).size(11.5).monospace().color(FAINT)).on_hover_text(&id);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let copied = self.just_copied();
+                let button = if copied {
+                    Button::new(tr("Copied", "Copiado")).icon(Icon::Check).variant(Variant::Success)
+                } else {
+                    Button::new(tr("Copy ID", "Copiar ID")).icon(Icon::Copy)
+                };
+                let tip = if copied { tr("Copied!", "Copiado!") } else { tr("Copy my ID to send to someone", "Copiar meu ID para enviar a alguém") };
+                if button.size(Size::Small).tooltip(tip).show(ui).clicked() {
+                    self.copy_my_id(ui.ctx());
+                }
+            });
+        });
+    }
+
+    // ───────────────────────────── conteúdo ─────────────────────────────
+
+    /// Cabeçalho da área principal: título da página e o status atual.
+    fn page_header(&self, ui: &mut egui::Ui) {
+        let (title, subtitle) = match (self.tab, self.mode) {
+            (Tab::Share, Mode::Sharing) => (tr("Share screen", "Transmitir tela"), tr("You're live. You can switch screen and quality without stopping.", "Você está ao vivo. Dá para trocar tela e qualidade sem parar.")),
+            (Tab::Share, _) => (tr("Share screen", "Transmitir tela"), tr("Pick a screen, invite your viewers and go live.", "Escolha a tela, convide quem vai assistir e entre ao vivo.")),
+            (Tab::Watch, Mode::Watching) => (tr("Watching", "Assistindo"), tr("Double-click the image for full screen.", "Clique duas vezes na imagem para tela cheia.")),
+            (Tab::Watch, _) => (tr("Watch", "Assistir"), tr("Join someone's stream using their ID.", "Entre na transmissão de alguém com o ID da pessoa.")),
+        };
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).size(20.0).strong().color(TEXT));
+            ui.label(RichText::new(subtitle).size(13.0).color(MUTED));
+            // Erros continuam aparecendo (ID inválido, conexão caiu...), só que sem o selo.
+            if self.status_error {
+                ui.label(RichText::new(&self.status).size(13.0).color(RED));
+            }
+        });
+    }
+
+    fn share_page(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            self.screen_card(ui);
+            self.invite_card(ui);
+            self.quality_card(ui);
+            ui.add_space(4.0);
+        });
+    }
+
+    fn screen_card(&mut self, ui: &mut egui::Ui) {
+        let loading = if self.share_app { self.windows_loading } else { self.screens_loading };
+        let mut refresh = false;
+        let live = self.mode == Mode::Sharing;
+        let subtitle = match (self.share_app, live) {
+            (false, true) => tr("Click another screen or switch to an app, without stopping.", "Clique em outra tela ou troque para um app, sem parar."),
+            (false, false) => tr("Share a whole monitor, or just one app.", "Compartilhe um monitor inteiro ou só um app."),
+            (true, true) => tr("Click another app or switch to full screen, without stopping.", "Clique em outro app ou troque para tela inteira, sem parar."),
+            (true, false) => tr("Only this app's window and sound are shared.", "Só a janela e o som deste app são compartilhados."),
+        };
+        let tip = if self.share_app {
+            tr("Look for open apps again", "Procura os apps abertos de novo")
+        } else {
+            tr("Look for screens again and refresh the previews", "Procura as telas de novo e atualiza as miniaturas")
+        };
+        card(
+            ui,
+            tr("Share", "Compartilhar"),
+            subtitle,
+            |ui| {
+                if loading {
+                    ui.spinner();
+                } else if Button::new(tr("Refresh", "Atualizar")).icon(Icon::Refresh).size(Size::Small).tooltip(tip).show(ui).clicked() {
+                    refresh = true;
+                }
+            },
+            |ui| {
+                let mut mode = self.share_app;
+                let options = [(false, tr("Full screen", "Tela inteira").to_string()), (true, tr("App", "App").to_string())];
+                if segmented(ui, &mut mode, &options) {
+                    self.set_share_app(mode);
+                }
+                ui.add_space(4.0);
+                if let Some(e) = &self.screens_error {
+                    ui.colored_label(RED, e);
+                }
+
+                if self.share_app {
+                    if self.windows.is_empty() && !self.windows_loading {
+                        ui.label(RichText::new(tr("No open apps found. Open the app and click Refresh.", "Nenhum app aberto encontrado. Abra o app e clique em Atualizar.")).color(FAINT));
+                    }
+                    let mut clicked = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                        for w in &self.windows {
+                            let selected = self.selected_window.map(|(id, _)| id) == Some(w.id);
+                            let app = if w.app.is_empty() { w.title.as_str() } else { w.app.as_str() };
+                            if tile(ui, w.thumb.as_ref(), app, &w.title, selected).clicked() {
+                                clicked = Some((w.id, w.pid));
+                            }
+                        }
+                    });
+                    if let Some((id, pid)) = clicked {
+                        self.select_window(id, pid);
+                    }
+                } else {
+                    let mut clicked = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                        for (i, screen) in self.screens.iter().enumerate() {
+                            let name = format!("{} {}", tr("Screen", "Tela"), i + 1);
+                            let primary = if screen.primary { tr(" · primary", " · principal") } else { "" };
+                            let detail = format!("{} × {}{}", screen.width, screen.height, primary);
+                            if tile(ui, screen.thumb.as_ref(), &name, &detail, self.selected_screen == Some(screen.id)).clicked() {
+                                clicked = Some(screen.id);
+                            }
+                        }
+                    });
+                    if let Some(id) = clicked {
+                        self.select_screen(id);
+                    }
+                }
+            },
+        );
+        if refresh {
+            if self.share_app {
+                self.load_windows();
+            } else {
+                self.load_screens();
+            }
+        }
+    }
+
+    /// Janela do filtro de chat de voz: marque os programas cujo som não deve ir na transmissão.
+    fn filter_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.filter_open;
+        let mut toggle = None;
+        let mut refresh = false;
+        egui::Window::new(tr("Voice chat filter", "Filtro de chat de voz"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([440.0, 480.0])
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::same(18.0)))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(tr(
+                        "Checked programs are left out of the stream's sound, so viewers don't hear their own voice from Discord, TeamSpeak and similar apps.",
+                        "O som dos programas marcados fica fora da transmissão, para quem assiste não ouvir a própria voz pelo Discord, TeamSpeak e parecidos.",
+                    ))
+                    .color(MUTED),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter_search)
+                            .desired_width(ui.available_width() - 120.0)
+                            .margin(egui::vec2(10.0, 7.0))
+                            .hint_text(tr("Search programs", "Buscar programas")),
+                    );
+                    if self.processes_loading {
+                        ui.spinner();
+                    } else if Button::new(tr("Refresh", "Atualizar")).icon(Icon::Refresh).size(Size::Small).show(ui).clicked() {
+                        refresh = true;
+                    }
+                });
+                ui.add_space(4.0);
+
+                // Marcados (mesmo que fechados agora) + programas abertos, sem repetir.
+                let filter = self.share_state.audio_filter.lock().unwrap().clone();
+                let mut rows: Vec<(String, bool, bool)> = Vec::new(); // (nome, marcado, tocando som)
+                for p in &self.processes {
+                    rows.push((p.name.clone(), filter.contains(&p.name), p.audio));
+                }
+                for name in &filter {
+                    if !rows.iter().any(|r| &r.0 == name) {
+                        rows.push((name.clone(), true, false));
+                    }
+                }
+                let search = self.filter_search.trim().to_lowercase();
+                rows.retain(|r| search.is_empty() || r.0.contains(&search));
+                // Tocando som primeiro, depois marcados, depois o resto.
+                rows.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    for (name, checked, audio) in &rows {
+                        ui.horizontal(|ui| {
+                            let mut on = *checked;
+                            if ui.checkbox(&mut on, RichText::new(name).color(TEXT)).changed() {
+                                toggle = Some(name.clone());
+                            }
+                            if *audio {
+                                pill(ui, tr("playing audio", "tocando som"), GREEN.gamma_multiply(0.25), GREEN, false);
+                            }
+                        });
+                    }
+                    if rows.is_empty() && !self.processes_loading {
+                        ui.label(RichText::new(tr("No programs found.", "Nenhum programa encontrado.")).color(FAINT));
+                    }
+                });
+            });
+        self.filter_open = open;
+        if let Some(name) = toggle {
+            self.toggle_filter(&name);
+        }
+        if refresh {
+            self.load_processes();
+        }
+    }
+
+    fn invite_card(&mut self, ui: &mut egui::Ui) {
+        card(
+            ui,
+            tr("Invite", "Convidar"),
+            tr("Ask each person for their ID (the \"Copy ID\" button at the bottom-left of their app) and paste it here.", "Peça o ID de cada pessoa (botão \"Copiar ID\", no canto inferior esquerdo do app dela) e cole aqui."),
+            |_| {},
+            |ui| {
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 240.0).max(200.0);
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut self.add_input)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(width)
+                            .margin(egui::vec2(10.0, 8.0))
+                            .hint_text(tr("Viewer's ID", "ID de quem vai assistir")),
+                    );
+                    let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if Button::new(tr("Paste", "Colar")).icon(Icon::Paste).tooltip(tr("Paste the copied ID", "Cola o ID copiado")).show(ui).clicked() {
+                        if let Some(text) = clipboard_text() {
+                            self.add_input = text;
+                            self.add_viewers();
+                        }
+                    }
+                    let has_text = !self.add_input.trim().is_empty();
+                    let add = Button::new(tr("Add", "Adicionar")).icon(Icon::UserPlus).primary().enabled(has_text).show(ui);
+                    if add.clicked() || (enter && has_text) {
+                        self.add_viewers();
+                    }
+                });
+                if let Some(e) = &self.add_error {
+                    ui.colored_label(RED, e);
+                }
+            },
+        );
+    }
+
+    fn quality_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, tr("Quality and audio", "Qualidade e áudio"), tr("You can change the quality while live.", "Pode trocar a qualidade durante a transmissão."), |_| {}, |ui| {
+            let mut changed = false;
+            egui::Grid::new("qualidade").num_columns(2).spacing([16.0, 12.0]).show(ui, |ui| {
+                ui.label(RichText::new(tr("Resolution", "Resolução")).color(MUTED));
+                let options: Vec<(u32, String)> =
+                    video::RESOLUTIONS.iter().enumerate().map(|(i, (name, _, _))| (i as u32, name.to_string())).collect();
+                changed |= segmented(ui, &mut self.res_choice, &options);
+                ui.end_row();
+
+                ui.label(RichText::new(tr("Frame rate", "Fluidez")).color(MUTED));
+                let options: Vec<(u32, String)> = video::FPS_CHOICES.iter().map(|f| (*f, format!("{f} fps"))).collect();
+                changed |= segmented(ui, &mut self.fps_choice, &options);
+                ui.end_row();
+
+                ui.label(RichText::new(tr("Audio", "Áudio")).color(MUTED));
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(self.mode == Mode::Idle, |ui| {
+                        let options: Vec<(AudioSource, String)> =
+                            AudioSource::available().iter().map(|s| (*s, s.label().to_string())).collect();
+                        segmented(ui, &mut self.audio_source, &options);
+                    });
+                    if self.audio_source == AudioSource::System && cfg!(windows) {
+                        if self.share_app {
+                            ui.label(RichText::new(tr("only this app's sound", "só o som deste app")).size(12.5).color(FAINT));
+                        } else {
+                            let count = self.share_state.audio_filter.lock().unwrap().len();
+                            let label = format!("{} ({count})", tr("Voice chat filter", "Filtro de chat de voz"));
+                            let tip = tr(
+                                "Choose programs whose sound is left out (Discord, TeamSpeak...)",
+                                "Escolha programas cujo som fica de fora (Discord, TeamSpeak...)",
+                            );
+                            // Pode mexer ao vivo: o filtro vale na hora.
+                            if Button::new(&label).icon(Icon::Muted).size(Size::Small).tooltip(tip).show(ui).clicked() {
+                                self.filter_open = true;
+                                self.load_processes();
+                            }
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            if changed {
+                // Durante a transmissão a troca vale na hora.
+                self.share_state.res.store(self.res_choice, Ordering::Relaxed);
+                self.share_state.fps.store(self.fps_choice, Ordering::Relaxed);
+            }
+
+            // O que vai sair de verdade: a tela nunca é aumentada.
+            let (max_w, max_h) = video::resolution(self.res_choice);
+            let screen = self.screens.iter().find(|s| Some(s.id) == self.selected_screen && !self.share_app);
+            let (w, h) = match screen {
+                Some(s) if s.width > 0 && s.height > 0 => encoder::fit_size(s.width, s.height, max_w, max_h),
+                _ => (max_w, max_h),
+            };
+            let mbps = video::bitrate_for(w, h, self.fps_choice) as f64 / 1e6;
+            let people = self.allowed.len().max(1);
+            let mut text = match i18n::lang() {
+                Lang::En => format!("{w}×{h} at {} fps · ~{mbps:.1} Mbps upload per viewer", self.fps_choice),
+                Lang::Pt => format!("{w}×{h} a {} fps · ~{mbps:.1} Mbps de upload por espectador", self.fps_choice),
+            };
+            if people > 1 {
+                text += &format!(" ({:.1} Mbps {} {people})", mbps * people as f64, tr("for", "para"));
+            }
+            ui.add_space(2.0);
+            ui.label(RichText::new(text).size(12.5).color(FAINT));
+            ui.label(RichText::new(tr("1080p makes text sharper; 60 fps is better for games and video.", "1080p deixa o texto mais nítido; 60 fps é melhor para jogos e vídeos.")).size(12.5).color(FAINT));
+        });
+    }
+
+    /// Barra de ação fixa embaixo da página de transmissão.
+    fn share_action_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            match self.mode {
+                Mode::Sharing => {
+                    pill(ui, tr("LIVE", "AO VIVO"), RED, Color32::WHITE, true);
+                    ui.label(RichText::new(format!("{} {}", self.viewers.len(), tr("watching", "assistindo"))).strong().color(TEXT));
+                    if !self.share_info.is_empty() {
+                        ui.label(RichText::new(&self.share_info).size(12.5).color(FAINT)).on_hover_text(
+                            tr("GPU: uses the graphics card's video encoder (NVENC, Quick Sync or AMF). CPU: fallback when there's no GPU encoder. The bitrate adapts to your viewers' network on its own.", "GPU: usa o encoder de vídeo da placa (NVENC, Quick Sync ou AMF). CPU: reserva, quando não há encoder na GPU. O bitrate se ajusta sozinho à rede de quem assiste."),
+                        );
+                    }
+                }
+                _ => {
+                    let missing = if self.endpoint.is_none() {
+                        Some(tr("Please wait, connecting to the network...", "Aguarde, conectando à rede..."))
+                    } else if !self.target_ready() {
+                        Some(if self.share_app { tr("Pick an app.", "Escolha um app.") } else { tr("Pick a screen.", "Escolha uma tela.") })
+                    } else if self.allowed.is_empty() {
+                        Some(tr("Invite at least one person.", "Convide pelo menos uma pessoa."))
+                    } else {
+                        None
+                    };
+                    let (text, color) = match missing {
+                        Some(m) => (m.to_string(), MUTED),
+                        None => (format!("{} · {} {}", tr("Ready", "Pronto"), self.allowed.len(), tr("invited", "convidado(s)")), TEXT),
+                    };
+                    ui.label(RichText::new(text).color(color));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.mode {
+                Mode::Sharing => {
+                    let stop = Button::new(tr("End stream", "Encerrar transmissão")).icon(Icon::StopLive).danger().size(Size::Large).min_width(200.0);
+                    if stop.show(ui).clicked() {
                         self.stop();
                     }
                 }
-                Mode::Sharing => {}
+                _ => {
+                    let ready = self.endpoint.is_some() && self.target_ready() && !self.allowed.is_empty();
+                    let go = Button::new(tr("Go live", "Entrar ao vivo")).icon(Icon::GoLive).primary().size(Size::Large).min_width(200.0);
+                    if go.enabled(ready).show(ui).clicked() {
+                        self.start_share();
+                    }
+                }
+            });
+        });
+    }
+
+    /// Desenha a transmissão. Por padrão cabe na janela; em "tamanho real", cada
+    /// pixel do vídeo ocupa exatamente um pixel do monitor (o mais nítido possível).
+    fn draw_stream(&mut self, ui: &mut egui::Ui) {
+        let Some(texture) = self.texture.clone() else { return };
+        let ppp = ui.ctx().pixels_per_point();
+        // Tamanho em "pontos" que dá 1 pixel de vídeo = 1 pixel físico, mesmo com a
+        // escala do Windows em 125%/150% (antes a imagem era ampliada e borrava).
+        let native = texture.size_vec2() / ppp;
+        let snap = |v: f32| (v * ppp).round() / ppp;
+
+        let response = if self.actual_size && !self.fullscreen {
+            egui::ScrollArea::both()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    let avail = ui.available_size();
+                    let pad = egui::vec2(((avail.x - native.x) / 2.0).max(0.0), ((avail.y - native.y) / 2.0).max(0.0));
+                    let (rect, response) = ui.allocate_exact_size(native + pad * 2.0, Sense::click());
+                    let min = rect.min + pad;
+                    let rect = egui::Rect::from_min_size(egui::pos2(snap(min.x), snap(min.y)), native);
+                    egui::Image::from_texture(&texture).paint_at(ui, rect);
+                    response
+                })
+                .inner
+        } else {
+            let area = ui.available_rect_before_wrap();
+            let mut scale = (area.width() / native.x).min(area.height() / native.y);
+            // Em janela não amplia além de 100% (ampliar borra); em tela cheia preenche.
+            if !self.fullscreen {
+                scale = scale.min(1.0);
             }
-            ui.separator();
-            ui.label("Volume:");
-            let slider = ui.add(egui::Slider::new(&mut self.volume_ui, 0.0..=1.5).show_value(false));
-            let mute = ui.checkbox(&mut self.muted, "Mudo");
-            if slider.changed() || mute.changed() {
+            let size = egui::vec2(snap(native.x * scale), snap(native.y * scale));
+            let min = area.center() - size / 2.0;
+            let rect = egui::Rect::from_min_size(egui::pos2(snap(min.x), snap(min.y)), size);
+            let response = ui.allocate_rect(area, Sense::click());
+            egui::Image::from_texture(&texture).paint_at(ui, rect);
+            response
+        };
+        if response.on_hover_text(tr("Double-click for full screen", "Clique duas vezes para tela cheia")).double_clicked() {
+            let on = !self.fullscreen;
+            self.set_fullscreen(ui.ctx(), on);
+        }
+    }
+
+    fn watch_page(&mut self, ui: &mut egui::Ui) {
+        if self.texture.is_some() {
+            self.draw_stream(ui);
+            return;
+        }
+
+        if self.mode == Mode::Watching {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.33);
+                ui.add(egui::Spinner::new().size(36.0).color(ACCENT));
+                ui.add_space(8.0);
+                ui.label(RichText::new(&self.status).size(17.0).color(TEXT));
+                ui.label(
+                    RichText::new(tr("If it takes a while, check that they went live and added your ID.", "Se demorar, confira se a pessoa entrou ao vivo e adicionou o seu ID.")).color(MUTED),
+                );
+            });
+            return;
+        }
+
+        // Cartão central para entrar numa transmissão.
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.12).min(70.0));
+            ui.allocate_ui(egui::vec2(560.0_f32.min(ui.available_width()), 0.0), |ui| {
+                egui::Frame::none().fill(BG_CARD).rounding(14.0).inner_margin(egui::Margin::same(28.0)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 28.0, ACCENT.gamma_multiply(0.25));
+                        Icon::Eye.paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(26.0)), ACCENT_HOVER);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(tr("Join a stream", "Entrar em uma transmissão")).size(20.0).strong().color(TEXT));
+                        ui.label(RichText::new(tr("The person must have added your ID first.", "A pessoa precisa ter adicionado o seu ID antes.")).color(MUTED));
+                    });
+                    ui.add_space(16.0);
+
+                    step(ui, "1", tr("Send your ID to the person sharing", "Envie o seu ID para quem vai transmitir"));
+                    ui.horizontal(|ui| {
+                        ui.add_space(30.0);
+                        let copied = self.just_copied();
+                        let button = if copied {
+                            Button::new(tr("Copied", "Copiado")).icon(Icon::Check).variant(Variant::Success)
+                        } else {
+                            Button::new(tr("Copy my ID", "Copiar meu ID")).icon(Icon::Copy)
+                        };
+                        if button.enabled(!self.my_id.is_empty()).show(ui).clicked() {
+                            self.copy_my_id(ui.ctx());
+                        }
+                    });
+                    ui.add_space(4.0);
+                    step(ui, "2", tr("Wait for them to add you and go live", "Espere a pessoa adicionar você e entrar ao vivo"));
+                    ui.add_space(4.0);
+                    step(ui, "3", tr("Paste their ID", "Cole o ID dela"));
+                    let mut go = false;
+                    ui.horizontal(|ui| {
+                        ui.add_space(30.0);
+                        let input = ui.add(
+                            egui::TextEdit::singleline(&mut self.peer_input)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(ui.available_width() - 110.0)
+                                .margin(egui::vec2(10.0, 8.0))
+                                .hint_text(tr("Sharer's ID", "ID de quem transmite")),
+                        );
+                        go |= input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if Button::new(tr("Paste", "Colar")).icon(Icon::Paste).tooltip(tr("Paste the copied ID", "Cola o ID copiado")).show(ui).clicked() {
+                            if let Some(text) = clipboard_text() {
+                                self.peer_input = text.trim().to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(14.0);
+                    let ready = self.endpoint.is_some() && !self.peer_input.trim().is_empty();
+                    let button = Button::new(tr("Watch", "Assistir")).icon(Icon::Play).primary().size(Size::Large).full_width();
+                    go |= button.enabled(ready).show(ui).clicked();
+                    if go && ready {
+                        self.start_watch();
+                    }
+                });
+            });
+        });
+    }
+
+    /// Controles de quem assiste, no estilo de uma chamada: botões redondos centralizados.
+    fn watch_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            // Estatísticas à esquerda.
+            if let Some(texture) = &self.texture {
+                let [w, h] = texture.size();
+                pill(ui, &format!("{w}×{h}"), BG_ACTIVE, TEXT, false);
+                pill(ui, &format!("{} FPS", self.frame_times.len()), BG_ACTIVE, TEXT, false);
+            }
+            if let Some((kind, latency)) = self.link {
+                let (text, color) = link_label(kind);
+                let ms = latency.map(|l| format!(" · {l} ms")).unwrap_or_default();
+                pill(ui, &format!("{text}{ms}"), color.gamma_multiply(0.25), color, false);
+            }
+
+            // Controles no centro.
+            let controls_width = 46.0 * 4.0 + 12.0 * 4.0 + 120.0;
+            let left = (ui.available_width() - controls_width) / 2.0 - 120.0;
+            ui.add_space(left.max(8.0));
+            ui.spacing_mut().item_spacing.x = 12.0;
+
+            let silent = self.muted || self.volume_ui == 0.0;
+            let mute = Button::round(if silent { Icon::Muted } else { Icon::Volume })
+                .active(silent)
+                .tooltip(if silent { tr("Unmute", "Ativar som") } else { tr("Mute", "Silenciar") });
+            if mute.show(ui).clicked() {
+                self.muted = !self.muted;
                 self.apply_volume();
+            }
+            if ui.add(egui::Slider::new(&mut self.volume_ui, 0.0..=1.5).show_value(false)).changed() {
+                self.muted = false;
+                self.apply_volume();
+            }
+            let actual = Button::round(Icon::ActualSize)
+                .active(self.actual_size)
+                .tooltip(tr("Actual size: every pixel of the stream, no downscaling (sharpest text)", "Tamanho real: cada pixel da transmissão sem reduzir (texto mais nítido)"));
+            if actual.show(ui).clicked() {
+                self.actual_size = !self.actual_size;
+            }
+            let full = Button::round(if self.fullscreen { Icon::Minimize } else { Icon::Maximize }).tooltip(tr("Full screen (Esc to exit)", "Tela cheia (Esc para sair)"));
+            if full.show(ui).clicked() {
+                let on = !self.fullscreen;
+                self.set_fullscreen(ui.ctx(), on);
+            }
+            if Button::round(Icon::Leave).danger().tooltip(tr("Leave stream", "Sair da transmissão")).show(ui).clicked() {
+                self.stop();
             }
         });
     }
 }
 
+fn link_label(kind: LinkKind) -> (&'static str, Color32) {
+    match kind {
+        LinkKind::Direct => (tr("Direct connection", "Conexão direta"), GREEN),
+        LinkKind::Mixed => (tr("Connecting directly...", "Conectando direto..."), AMBER),
+        LinkKind::Relay => (tr("Via server", "Via servidor"), AMBER),
+        LinkKind::Unknown => (tr("Unknown", "Desconhecida"), FAINT),
+    }
+}
+
+fn step(ui: &mut egui::Ui, number: &str, text: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), 11.0, BG_ACTIVE);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, number, FontId::proportional(12.0), TEXT);
+        ui.add_space(2.0);
+        ui.label(RichText::new(text).size(14.5).color(TEXT));
+    });
+}
+
+/// Corta um texto para caber numa largura aproximada (com "…").
+fn ellipsize(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Miniatura clicável (tela ou app), com borda de destaque quando escolhida.
+fn tile(ui: &mut egui::Ui, thumb: Option<&egui::TextureHandle>, title: &str, detail: &str, selected: bool) -> egui::Response {
+    let pad = 8.0;
+    let size = egui::vec2(THUMB.x + pad * 2.0, THUMB.y + pad * 2.0 + 40.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(10.0), if hovered || selected { BG_HOVER } else { BG_SIDE });
+    if selected {
+        p.rect_stroke(rect, Rounding::same(10.0), Stroke::new(2.0_f32, ACCENT));
+    }
+    let image_rect = egui::Rect::from_min_size(rect.min + Vec2::splat(pad), THUMB);
+    match thumb {
+        Some(texture) => {
+            // Mantém a proporção (janelas não são 16:9) e centraliza na área da miniatura.
+            let size = texture.size_vec2();
+            let scale = (THUMB.x / size.x).min(THUMB.y / size.y);
+            let fitted = egui::Rect::from_center_size(image_rect.center(), size * scale);
+            p.rect_filled(image_rect, Rounding::same(6.0), BG_INPUT);
+            egui::Image::from_texture(texture).rounding(6.0).paint_at(ui, fitted);
+        }
+        None => {
+            p.rect_filled(image_rect, Rounding::same(6.0), BG_INPUT);
+            p.text(image_rect.center(), Align2::CENTER_CENTER, tr("no preview", "sem prévia"), FontId::proportional(12.0), FAINT);
+        }
+    }
+    let p = ui.painter();
+    let text_y = image_rect.bottom() + 12.0;
+    p.text(egui::pos2(rect.left() + pad + 2.0, text_y), Align2::LEFT_TOP, ellipsize(title, 24), FontId::proportional(14.0), TEXT);
+    p.text(egui::pos2(rect.left() + pad + 2.0, text_y + 17.0), Align2::LEFT_TOP, ellipsize(detail, 30), FontId::proportional(11.5), FAINT);
+    if selected {
+        let c = egui::pos2(rect.right() - pad - 10.0, text_y + 12.0);
+        p.circle_filled(c, 10.0, ACCENT);
+        Icon::Check.paint(ui, egui::Rect::from_center_size(c, Vec2::splat(13.0)), Color32::WHITE);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
+        if self.mode == Mode::Watching {
+            // mantém o contador de FPS atualizado mesmo com a imagem parada
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
 
-        egui::TopBottomPanel::top("controles").show(ctx, |ui| {
-            ui.add_space(10.0);
-            self.id_row(ui);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(self.mode == Mode::Idle, |ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Share, "Transmitir minha tela");
-                    ui.selectable_value(&mut self.tab, Tab::Watch, "Assistir alguém");
-                });
-            });
-            ui.separator();
-            match self.tab {
-                Tab::Share => self.share_controls(ui),
-                Tab::Watch => self.watch_controls(ui),
+        if self.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.set_fullscreen(ctx, false);
+        }
+
+        // Tela cheia: só a imagem, em fundo preto.
+        if self.fullscreen && self.texture.is_some() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(Color32::BLACK))
+                .show(ctx, |ui| self.watch_page(ui));
+            return;
+        }
+
+        egui::SidePanel::left("lateral")
+            .exact_width(260.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::none().fill(BG_SIDE))
+            .show(ctx, |ui| self.sidebar(ui));
+
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(BG_MAIN)).show(ctx, |ui| {
+            egui::TopBottomPanel::top("cabecalho")
+                .frame(egui::Frame::none().fill(BG_MAIN).inner_margin(egui::Margin { left: 24.0, right: 24.0, top: 18.0, bottom: 14.0 }))
+                .show_separator_line(true)
+                .show_inside(ui, |ui| self.page_header(ui));
+
+            let watching_video = self.tab == Tab::Watch && self.mode == Mode::Watching;
+            if self.tab == Tab::Share || watching_video {
+                egui::TopBottomPanel::bottom("acoes")
+                    .frame(egui::Frame::none().fill(BG_SIDE).inner_margin(egui::Margin::symmetric(24.0, 12.0)))
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| match self.tab {
+                        Tab::Share => self.share_action_bar(ui),
+                        Tab::Watch => self.watch_controls(ui),
+                    });
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let waiting = match self.mode {
-                    Mode::Sharing => self.viewers.is_empty(),
-                    Mode::Watching => self.texture.is_none(),
-                    Mode::Idle => false,
-                };
-                if waiting {
-                    ui.spinner();
-                }
-                ui.label(&self.status);
-            });
-            ui.add_space(10.0);
+
+            let content_fill = if watching_video && self.texture.is_some() { BG_DEEP } else { BG_MAIN };
+            let margin = if watching_video { 0.0 } else { 24.0 };
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(content_fill).inner_margin(egui::Margin::same(margin)))
+                .show_inside(ui, |ui| match self.tab {
+                    Tab::Share => self.share_page(ui),
+                    Tab::Watch => self.watch_page(ui),
+                });
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.centered_and_justified(|ui| {
-                if let Some(texture) = &self.texture {
-                    ui.add(egui::Image::from_texture(texture).shrink_to_fit());
-                    return;
-                }
-                let hint = match (self.mode, self.tab) {
-                    (Mode::Sharing, _) => format!(
-                        "Sua tela está sendo transmitida em 720p a 30 fps.\nApenas os IDs da lista podem assistir.\n\n{} pessoa(s) assistindo agora.",
-                        self.viewers.len()
-                    ),
-                    (Mode::Watching, _) => "Aguardando a transmissão...".to_string(),
-                    (Mode::Idle, Tab::Share) => "1. Peça o ID de cada pessoa que vai assistir\n2. Cole os IDs na lista, um por linha\n3. Mande o seu ID para elas e clique em Iniciar transmissão".to_string(),
-                    (Mode::Idle, Tab::Watch) => "1. Copie o seu ID e mande para quem vai transmitir\n2. Cole o ID dessa pessoa no campo acima\n3. Clique em Assistir depois que ela iniciar a transmissão".to_string(),
-                };
-                ui.label(egui::RichText::new(hint).size(16.0).weak());
-            });
-        });
+        if self.filter_open {
+            self.filter_window(ctx);
+        }
     }
 }
