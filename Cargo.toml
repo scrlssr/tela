@@ -1,0 +1,24 @@
+[package]
+name = "tela"
+version = "0.1.0"
+edition = "2021"
+description = "Compartilhamento de tela P2P criptografado entre dois usuários"
+
+[dependencies]
+# Conexão P2P: QUIC + TLS 1.3, hole punching e endereçamento por chave pública
+iroh = "0.35"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+# Captura de tela (Windows, macOS, Linux/X11)
+xcap = "0.4"
+# Codificação/decodificação H.264 (compila o OpenH264 da Cisco a partir do código-fonte)
+openh264 = "0.6"
+# Interface gráfica
+eframe = "0.29"
+# Áudio: captura/reprodução e compressão Opus (o opus compila a libopus; precisa de CMake)
+cpal = "0.15"
+opus = "0.3"
+bytes = "1"
+
+[profile.release]
+opt-level = 3

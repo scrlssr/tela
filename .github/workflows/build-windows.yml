@@ -1,0 +1,27 @@
+name: Build Windows exe
+
+on:
+  push:
+  workflow_dispatch: # lets you start a build manually from the Actions tab
+
+jobs:
+  build:
+    runs-on: windows-latest # already has Visual Studio Build Tools and CMake
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Caches compiled crates so later builds take ~1-2 min instead of ~10
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release
+        env:
+          # Static C runtime: a single tela.exe with no extra DLLs needed
+          RUSTFLAGS: -C target-feature=+crt-static
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tela-windows
+          path: target/release/tela.exe
