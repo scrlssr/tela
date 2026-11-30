@@ -7,19 +7,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // sem console no Windows (release)
 
 mod audio;
+mod config;
 #[cfg(windows)]
 mod dxgi;
 mod encoder;
+#[cfg(target_os = "linux")]
+mod ffmpeg_encoder;
 mod i18n;
 #[cfg(windows)]
 mod mf;
+mod net;
+#[cfg(target_os = "linux")]
+mod pipewire_capture;
 #[cfg(windows)]
 mod proc_audio;
-mod net;
+#[cfg(target_os = "linux")]
+mod pulse_audio;
 mod ui;
+mod video;
 #[cfg(windows)]
 mod wgc;
-mod video;
+#[cfg(target_os = "linux")]
+mod x11_capture;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -95,6 +104,8 @@ pub enum Event {
     Windows(Result<Vec<video::WindowInfo>, String>),
     /// Programas para o filtro de chat de voz.
     Processes(Vec<ProcRow>),
+    /// Wayland: apps tocando som (para o som "só deste app").
+    AudioApps(Vec<String>),
     /// Tipo de conexão com quem transmite, e a latência em ms.
     Link(LinkKind, Option<u128>),
     /// Codificador em uso e bitrate atual (quem transmite).
@@ -214,6 +225,9 @@ struct App {
     processes: Vec<ProcRow>,
     processes_loading: bool,
     filter_search: String,
+    /// Wayland, modo app: apps tocando som e o escolhido (None = todos, com o filtro).
+    audio_apps: Vec<String>,
+    audio_app_choice: Option<String>,
     share_info: String,
     /// Qualidade escolhida: índice em video::RESOLUTIONS e fps.
     res_choice: u32,
@@ -282,6 +296,8 @@ impl App {
             processes: Vec::new(),
             processes_loading: false,
             filter_search: String::new(),
+            audio_apps: Vec::new(),
+            audio_app_choice: None,
             share_info: String::new(),
             res_choice: 1, // 1080p
             fps_choice: 30,
@@ -295,10 +311,11 @@ impl App {
             link: None,
             actual_size: false,
         };
-        app.load_screens();
-        #[cfg(windows)]
-        {
-            *app.share_state.audio_filter.lock().unwrap() = proc_audio::load_filter();
+        *app.share_state.audio_filter.lock().unwrap() = audio::load_filter();
+        // No Wayland a tela é escolhida no diálogo do sistema: não há miniaturas para carregar
+        // (e tentar capturar abriria um diálogo para cada uma).
+        if video::wayland() {
+            app.screens_loading = false;
         }
         app
     }
@@ -316,17 +333,19 @@ impl App {
         self.processes_loading = true;
         let n = self.notifier.clone();
         self.rt.spawn_blocking(move || {
-            #[cfg(windows)]
-            let rows = {
-                let window_pids: HashSet<u32> =
-                    xcap::Window::all().unwrap_or_default().iter().filter_map(|w| w.pid().ok()).collect();
-                proc_audio::list_processes(&window_pids)
-                    .into_iter()
-                    .map(|p| ProcRow { name: p.name, audio: p.audio })
-                    .collect()
+            // Janelas abertas (no Wayland não dá para listar: fica só quem toca som).
+            let window_pids: HashSet<u32> = if video::wayland() {
+                HashSet::new()
+            } else {
+                xcap::Window::all().unwrap_or_default().iter().filter_map(|w| w.pid().ok()).collect()
             };
-            #[cfg(not(windows))]
-            let rows = Vec::new();
+            #[cfg(windows)]
+            let entries = proc_audio::list_processes(&window_pids);
+            #[cfg(target_os = "linux")]
+            let entries = pulse_audio::list_processes(&window_pids);
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let entries: Vec<audio::ProcessEntry> = { let _ = window_pids; Vec::new() };
+            let rows = entries.into_iter().map(|p| ProcRow { name: p.name, audio: p.audio }).collect();
             n.emit(Event::Processes(rows));
         });
     }
@@ -339,26 +358,46 @@ impl App {
         } else {
             filter.push(name.to_string());
         }
-        #[cfg(windows)]
-        proc_audio::save_filter(&filter);
+        audio::save_filter(&filter);
     }
 
     /// Atualiza o que está sendo transmitido (tela inteira ou o app escolhido).
     fn apply_target(&self) {
         let (window, pid) = match (self.share_app, self.selected_window) {
+            // Wayland: a janela é escolhida no diálogo do sistema; qualquer valor ≠ 0 = modo app.
+            (true, _) if video::wayland() => (1, 0),
             (true, Some((id, pid))) => (id, pid),
             _ => (0, 0),
         };
         self.share_state.window.store(window, Ordering::Relaxed);
         self.share_state.window_pid.store(pid, Ordering::Relaxed);
+        // O som "só deste app" escolhido pelo nome vale só no modo app do Wayland.
+        let app_sound = if self.share_app && video::wayland() { self.audio_app_choice.clone() } else { None };
+        *self.share_state.audio_app.lock().unwrap() = app_sound;
     }
 
     fn set_share_app(&mut self, app: bool) {
         self.share_app = app;
-        if app && self.windows.is_empty() && !self.windows_loading {
+        if video::wayland() {
+            if app {
+                self.load_audio_apps();
+            }
+        } else if app && self.windows.is_empty() && !self.windows_loading {
             self.load_windows();
         }
         self.apply_target();
+    }
+
+    /// Wayland: apps tocando som agora, para escolher qual vai junto no modo app.
+    fn load_audio_apps(&mut self) {
+        let n = self.notifier.clone();
+        self.rt.spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            let apps = pulse_audio::audio_apps();
+            #[cfg(not(target_os = "linux"))]
+            let apps = Vec::new();
+            n.emit(Event::AudioApps(apps));
+        });
     }
 
     fn select_window(&mut self, id: u32, pid: u32) {
@@ -368,6 +407,9 @@ impl App {
 
     /// Pronto para transmitir: tela escolhida, ou app escolhido no modo app.
     fn target_ready(&self) -> bool {
+        if video::wayland() {
+            return true; // a escolha é feita no diálogo do sistema, ao entrar ao vivo
+        }
         if self.share_app { self.selected_window.is_some() } else { self.selected_screen.is_some() }
     }
 
@@ -531,6 +573,7 @@ impl App {
                 Event::ShareInfo(info) if self.mode == Mode::Sharing => self.share_info = info,
                 Event::Screens(result) => self.on_screens(ctx, result),
                 Event::Windows(result) => self.on_windows(ctx, result),
+                Event::AudioApps(apps) => self.audio_apps = apps,
                 Event::Processes(rows) => {
                     self.processes = rows;
                     self.processes_loading = false;
@@ -868,12 +911,15 @@ impl App {
         } else {
             tr("Look for screens again and refresh the previews", "Procura as telas de novo e atualiza as miniaturas")
         };
+        let wayland = video::wayland();
         card(
             ui,
             tr("Share", "Compartilhar"),
             subtitle,
             |ui| {
-                if loading {
+                if wayland {
+                    // Wayland: sem lista para atualizar (o sistema mostra as opções).
+                } else if loading {
                     ui.spinner();
                 } else if Button::new(tr("Refresh", "Atualizar")).icon(Icon::Refresh).size(Size::Small).tooltip(tip).show(ui).clicked() {
                     refresh = true;
@@ -890,7 +936,35 @@ impl App {
                     ui.colored_label(RED, e);
                 }
 
-                if self.share_app {
+                if wayland {
+                    // Wayland não deixa apps verem as telas e janelas dos outros: quem mostra
+                    // as opções é o próprio sistema, num diálogo, ao entrar ao vivo.
+                    let text = if self.share_app {
+                        tr(
+                            "When you go live, your system will ask which window to share.",
+                            "Ao entrar ao vivo, o sistema vai perguntar qual janela compartilhar.",
+                        )
+                    } else {
+                        tr(
+                            "When you go live, your system will ask which screen to share.",
+                            "Ao entrar ao vivo, o sistema vai perguntar qual tela compartilhar.",
+                        )
+                    };
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        Icon::Monitor.paint(ui, rect, MUTED);
+                        ui.label(RichText::new(text).color(MUTED));
+                    });
+                    if live
+                        && Button::new(tr("Choose again", "Escolher de novo"))
+                            .icon(Icon::Refresh)
+                            .tooltip(tr("Opens the system dialog to pick another screen or window", "Abre o diálogo do sistema para escolher outra tela ou janela"))
+                            .show(ui)
+                            .clicked()
+                    {
+                        self.share_state.pick.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if self.share_app {
                     if self.windows.is_empty() && !self.windows_loading {
                         ui.label(RichText::new(tr("No open apps found. Open the app and click Refresh.", "Nenhum app aberto encontrado. Abra o app e clique em Atualizar.")).color(FAINT));
                     }
@@ -1072,8 +1146,33 @@ impl App {
                             AudioSource::available().iter().map(|s| (*s, s.label().to_string())).collect();
                         segmented(ui, &mut self.audio_source, &options);
                     });
-                    if self.audio_source == AudioSource::System && cfg!(windows) {
-                        if self.share_app {
+                    if self.audio_source == AudioSource::System && cfg!(any(windows, target_os = "linux")) {
+                        if self.share_app && video::wayland() {
+                            // Wayland não diz de qual app é a janela escolhida: a pessoa escolhe o som.
+                            let mut choice = self.audio_app_choice.clone();
+                            let all = tr("All apps (with voice chat filter)", "Todos os apps (com o filtro de chat de voz)");
+                            egui::ComboBox::from_id_salt("som_do_app")
+                                .selected_text(choice.clone().unwrap_or_else(|| all.to_string()))
+                                .width(240.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut choice, None, all);
+                                    for app in &self.audio_apps {
+                                        ui.selectable_value(&mut choice, Some(app.clone()), app);
+                                    }
+                                    if self.audio_apps.is_empty() {
+                                        ui.label(RichText::new(tr("No app is playing sound now", "Nenhum app tocando som agora")).color(FAINT));
+                                    }
+                                })
+                                .response
+                                .on_hover_text(tr("Which app's sound goes with the stream", "O som de qual app vai junto na transmissão"));
+                            if choice != self.audio_app_choice {
+                                self.audio_app_choice = choice;
+                                self.apply_target();
+                            }
+                            if Button::icon_only(Icon::Refresh).size(Size::Small).tooltip(tr("Refresh the list", "Atualizar a lista")).show(ui).clicked() {
+                                self.load_audio_apps();
+                            }
+                        } else if self.share_app {
                             ui.label(RichText::new(tr("only this app's sound", "só o som deste app")).size(12.5).color(FAINT));
                         } else {
                             let count = self.share_state.audio_filter.lock().unwrap().len();

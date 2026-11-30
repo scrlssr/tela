@@ -50,6 +50,83 @@ impl AudioSource {
     }
 }
 
+// ───────────────────────────── alvo e filtro ─────────────────────────────
+
+/// O que o "Som do computador" captura. Lido o tempo todo, então pode mudar ao vivo.
+pub struct AudioTarget {
+    /// PID do app compartilhado (0 = tela inteira).
+    pub app_pid: Arc<AtomicU32>,
+    /// No Wayland não dá para saber o app da janela escolhida: a pessoa escolhe
+    /// o app do som pelo nome. `None` = usar `app_pid` / tela inteira.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub app_name: Arc<Mutex<Option<String>>>,
+    /// Programas filtrados no modo tela inteira (minúsculos).
+    pub filter: Arc<Mutex<Vec<String>>>,
+}
+
+/// Programas de chat de voz filtrados por padrão (nome do executável, minúsculo).
+#[cfg(windows)]
+pub const DEFAULT_FILTER: &[&str] = &[
+    "discord.exe",
+    "discordptb.exe",
+    "discordcanary.exe",
+    "teamspeak.exe",
+    "ts3client_win64.exe",
+    "ts3client_win32.exe",
+    "mumble.exe",
+    "skype.exe",
+    "zoom.exe",
+    "ms-teams.exe",
+    "teams.exe",
+    "whatsapp.exe",
+    "whatsapp.root.exe",
+    "telegram.exe",
+    "signal.exe",
+    "slack.exe",
+];
+
+#[cfg(not(windows))]
+pub const DEFAULT_FILTER: &[&str] = &[
+    "discord",
+    "discordptb",
+    "discordcanary",
+    "vesktop",
+    "webcord",
+    "armcord",
+    "legcord",
+    "teamspeak",
+    "teamspeak3",
+    "ts3client_linux_amd64",
+    "mumble",
+    "skypeforlinux",
+    "zoom",
+    "teams-for-linux",
+    "telegram-desktop",
+    "signal-desktop",
+    "slack",
+    "element-desktop",
+    "whatsapp-for-linux",
+];
+
+/// Filtro salvo; na primeira vez, os apps de chat de voz conhecidos.
+pub fn load_filter() -> Vec<String> {
+    match crate::config::read("audio_filter.txt") {
+        Some(text) => text.lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect(),
+        None => DEFAULT_FILTER.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+pub fn save_filter(names: &[String]) {
+    crate::config::write("audio_filter.txt", &names.join("\n"));
+}
+
+/// Um programa na lista do filtro.
+pub struct ProcessEntry {
+    pub name: String,
+    /// Está tocando (ou pode tocar) som agora.
+    pub audio: bool,
+}
+
 // ───────────────────────────── captura ─────────────────────────────
 
 type StereoFrames = Vec<[f32; 2]>;
@@ -67,12 +144,12 @@ pub enum CaptureKind {
 
 /// Captura áudio, codifica em Opus e publica no canal. Para quando `running` vira false.
 /// Bloqueia só até o dispositivo abrir (ou falhar).
-/// `target`: o que capturar no modo "Som do computador" (só no Windows).
+/// `target`: o que capturar no modo "Som do computador".
 pub fn start_capture(
     source: AudioSource,
     running: Arc<AtomicBool>,
     tx: broadcast::Sender<Arc<Vec<u8>>>,
-    #[cfg(windows)] target: crate::proc_audio::AudioTarget,
+    target: AudioTarget,
 ) -> Result<CaptureKind> {
     if source == AudioSource::Off {
         return Ok(CaptureKind::Other);
@@ -82,17 +159,21 @@ pub fn start_capture(
     // O Stream do cpal não pode mudar de thread: ele vive inteiro aqui dentro.
     std::thread::spawn(move || {
         let (pcm_tx, pcm_rx) = mpsc::sync_channel::<StereoFrames>(32);
-        // Som do computador por programa, se o Windows suportar; senão, o PC inteiro.
+        // Som do computador por programa (Windows: WASAPI por processo; Linux: PulseAudio/PipeWire).
         #[cfg(windows)]
         let per_app = source == AudioSource::System && crate::proc_audio::supported();
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let per_app = source == AudioSource::System && crate::pulse_audio::supported();
+        #[cfg(not(any(windows, target_os = "linux")))]
         let per_app = false;
         let setup = if per_app {
+            let running = running.clone();
             #[cfg(windows)]
-            {
-                let running = running.clone();
-                std::thread::spawn(move || crate::proc_audio::run(target, running, pcm_tx));
-            }
+            std::thread::spawn(move || crate::proc_audio::run(target, running, pcm_tx));
+            #[cfg(target_os = "linux")]
+            std::thread::spawn(move || crate::pulse_audio::run(target, running, pcm_tx));
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let _ = (target, running);
             Ok((None, OPUS_RATE, CaptureKind::PerApp))
         } else {
             let kind = if source == AudioSource::System { CaptureKind::WholePc } else { CaptureKind::Other };

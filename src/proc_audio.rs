@@ -9,7 +9,7 @@
 //! vários, capturamos cada programa permitido separadamente e misturamos.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Variant::VT_BLOB;
 
+use crate::audio::{AudioTarget, ProcessEntry};
+
 /// Taxa e formato que pedimos ao Windows (ele converte sozinho).
 const RATE: u32 = 48_000;
 /// Quanto áudio cada programa acumula antes de entrar na mistura (absorve atrasos).
@@ -31,58 +33,6 @@ const PRIME: usize = (RATE as usize) * 30 / 1000; // 30 ms
 /// Fila máxima por programa: acima disso descarta o mais antigo (evita atraso crescente).
 const MAX_QUEUE: usize = (RATE as usize) * 200 / 1000; // 200 ms
 const RESCAN: Duration = Duration::from_secs(2);
-
-/// Programas de chat de voz filtrados por padrão (nome do executável, minúsculo).
-pub const DEFAULT_FILTER: &[&str] = &[
-    "discord.exe",
-    "discordptb.exe",
-    "discordcanary.exe",
-    "teamspeak.exe",
-    "ts3client_win64.exe",
-    "ts3client_win32.exe",
-    "mumble.exe",
-    "skype.exe",
-    "zoom.exe",
-    "ms-teams.exe",
-    "teams.exe",
-    "whatsapp.exe",
-    "whatsapp.root.exe",
-    "telegram.exe",
-    "signal.exe",
-    "slack.exe",
-];
-
-/// O que capturar agora. Lido a cada volta, então pode mudar ao vivo.
-pub struct AudioTarget {
-    /// PID do app compartilhado (0 = tela inteira).
-    pub app_pid: Arc<AtomicU32>,
-    /// Executáveis filtrados no modo tela inteira (minúsculos).
-    pub filter: Arc<Mutex<Vec<String>>>,
-}
-
-// ───────────────────────────── filtro salvo ─────────────────────────────
-
-fn filter_file() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("APPDATA")?;
-    Some(std::path::Path::new(&base).join("tela").join("audio_filter.txt"))
-}
-
-/// Filtro salvo; na primeira vez, os apps de chat de voz conhecidos.
-pub fn load_filter() -> Vec<String> {
-    match filter_file().and_then(|p| std::fs::read_to_string(p).ok()) {
-        Some(text) => text.lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect(),
-        None => DEFAULT_FILTER.iter().map(|s| s.to_string()).collect(),
-    }
-}
-
-pub fn save_filter(names: &[String]) {
-    if let Some(path) = filter_file() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, names.join("\n"));
-    }
-}
 
 // ───────────────────────────── processos ─────────────────────────────
 
@@ -132,13 +82,6 @@ fn audio_session_pids() -> Vec<u32> {
         };
         run().unwrap_or_default()
     }
-}
-
-/// Um programa na lista do filtro.
-pub struct ProcessEntry {
-    pub name: String,
-    /// Tem sessão de áudio agora (provável fonte de som).
-    pub audio: bool,
 }
 
 /// Programas para mostrar no filtro: os que têm áudio e os que têm janela,

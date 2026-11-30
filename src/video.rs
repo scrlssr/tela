@@ -65,6 +65,10 @@ const THUMB_H: u32 = 180;
 
 /// Lista as telas da esquerda para a direita (a mesma ordem da mesa), com miniaturas.
 pub fn list_screens() -> Result<Vec<ScreenInfo>> {
+    // Wayland: a tela é escolhida no diálogo do sistema (capturar aqui abriria um diálogo por miniatura).
+    if wayland() {
+        return Ok(Vec::new());
+    }
     let mut monitors = xcap::Monitor::all()?;
     monitors.sort_by_key(|m| (m.x().unwrap_or(0), m.y().unwrap_or(0)));
     let screens: Vec<ScreenInfo> = monitors
@@ -99,6 +103,31 @@ pub struct WindowInfo {
 /// Janelas que dá para compartilhar: visíveis, não minimizadas, com título,
 /// de tamanho razoável e que não sejam o próprio app.
 pub fn list_windows() -> Result<Vec<WindowInfo>> {
+    // Wayland não deixa listar as janelas de outros apps: a escolha é pelo diálogo do sistema.
+    if wayland() {
+        return Ok(Vec::new());
+    }
+    // X11: lista própria (funciona também em i3, dwm e sem gerenciador de janelas).
+    #[cfg(target_os = "linux")]
+    {
+        let own = std::process::id();
+        let mut list = Vec::new();
+        for w in crate::x11_capture::list_windows()? {
+            if w.pid == own || w.title.trim().is_empty() {
+                continue;
+            }
+            // A miniatura também serve de teste: janela minimizada ou minúscula fica de fora.
+            let Ok(mut cap) = crate::x11_capture::ShmCapture::window(w.id) else { continue };
+            let Ok(img) = cap.capture() else { continue };
+            if img.width < 200 || img.height < 120 {
+                continue;
+            }
+            let thumb = thumbnail_bgrx(img.bgrx, img.width, img.height, img.pitch);
+            list.push(WindowInfo { id: w.id, pid: w.pid, app: w.app, title: w.title, thumb: Some(thumb) });
+        }
+        return Ok(list);
+    }
+    #[allow(unreachable_code)]
     let own = std::process::id();
     let mut list = Vec::new();
     for w in xcap::Window::all()? {
@@ -130,6 +159,8 @@ pub struct VideoControl {
     pub screen: Arc<AtomicU32>,
     /// Janela de um app específico (0 = tela inteira); também pode mudar ao vivo.
     pub window: Arc<AtomicU32>,
+    /// Wayland: muda para reabrir o diálogo do sistema ("escolher de novo").
+    pub pick: Arc<AtomicU32>,
     pub running: Arc<AtomicBool>,
     /// Alguém precisa de um keyframe (entrou agora ou perdeu pacotes).
     pub keyframe: Arc<AtomicBool>,
@@ -156,7 +187,7 @@ pub fn start_capture(
 
     let capture_tx = tx.clone();
     let capture_err = on_error.clone();
-    let capture_ctl = (ctl.screen, ctl.window, ctl.running, ctl.keyframe.clone(), ctl.res, ctl.fps.clone());
+    let capture_ctl = (ctl.screen, ctl.window, ctl.pick, ctl.running, ctl.keyframe.clone(), ctl.res, ctl.fps.clone());
     std::thread::spawn(move || capture_loop(capture_ctl, capture_tx, frame_tx, init_tx, capture_err));
     let encode_ctl = (ctl.keyframe, ctl.bitrate, ctl.base_bitrate, ctl.fps);
     std::thread::spawn(move || encode_loop(frame_rx, encode_ctl, tx, on_error, on_encoder));
@@ -166,18 +197,27 @@ pub fn start_capture(
         .context(tr("the capture thread stopped unexpectedly", "a thread de captura terminou inesperadamente"))?
 }
 
-type CaptureCtl = (Arc<AtomicU32>, Arc<AtomicU32>, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>);
+type CaptureCtl = (
+    Arc<AtomicU32>,
+    Arc<AtomicU32>,
+    Arc<AtomicU32>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    Arc<AtomicU32>,
+    Arc<AtomicU32>,
+);
 
 fn capture_loop(
-    (screen, window, running, keyframe, res, fps): CaptureCtl,
+    (screen, window, pick, running, keyframe, res, fps): CaptureCtl,
     video_tx: broadcast::Sender<Arc<VideoPacket>>,
     frame_tx: mpsc::SyncSender<Frame>,
     init: mpsc::Sender<Result<()>>,
     on_error: ErrorCallback,
 ) {
-    let target = |s: &AtomicU32, w: &AtomicU32| (s.load(Ordering::Relaxed), w.load(Ordering::Relaxed));
-    let mut current = target(&screen, &window);
-    let mut source = match Source::open(current) {
+    let target = || (screen.load(Ordering::Relaxed), window.load(Ordering::Relaxed), pick.load(Ordering::Relaxed));
+    let mut max_size = resolution(res.load(Ordering::Relaxed));
+    let mut current = target();
+    let mut source = match Source::open(current, max_size) {
         Ok(source) => {
             let _ = init.send(Ok(()));
             source
@@ -190,7 +230,6 @@ fn capture_loop(
 
     // Última imagem enviada: se a tela está parada e alguém entra, ela é reenviada como keyframe.
     let mut last: Option<Frame> = None;
-    let mut max_size = (0, 0);
     while running.load(Ordering::Relaxed) {
         let start = Instant::now();
         let frame_time = Duration::from_secs(1) / clamp_fps(fps.load(Ordering::Relaxed));
@@ -201,10 +240,10 @@ fn capture_loop(
             last = None;
         }
         // Troca de tela/app no meio da transmissão: os espectadores recomeçam por um keyframe.
-        let wanted = target(&screen, &window);
+        let wanted = target();
         if wanted != current {
             current = wanted;
-            if let Ok(s) = Source::open(wanted) {
+            if let Ok(s) = Source::open(wanted, max_size) {
                 source = s;
                 last = None;
                 keyframe.store(true, Ordering::Relaxed);
@@ -219,7 +258,7 @@ fn capture_loop(
         let need_key = keyframe.load(Ordering::Relaxed);
         let fresh = match source.capture(frame_time, need_key && last.is_none(), max_size) {
             Ok(fresh) => fresh,
-            Err(_) if matches!(source, Source::Window(_)) => {
+            Err(_) if source.is_app() => {
                 // Nunca cai para a tela inteira sozinho: mostraria o que a pessoa não escolheu.
                 return on_error(tr("The shared app was closed.", "O app compartilhado foi fechado.").to_string());
             }
@@ -244,15 +283,35 @@ fn capture_loop(
     // frame_tx é dropado aqui, o que encerra a thread do encoder.
 }
 
-/// De onde vêm as imagens: um monitor inteiro ou a janela de um app.
+/// Sessão Wayland? Lá a tela só pode ser capturada pelo diálogo do sistema (portal).
+pub fn wayland() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    session == "wayland" || (session != "x11" && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()))
+}
+
+/// De onde vêm as imagens: um monitor inteiro, a janela de um app, ou (Wayland)
+/// o que a pessoa escolheu no diálogo do sistema.
 enum Source {
     Screen(ScreenSource),
     Window(WindowSource),
+    #[cfg(target_os = "linux")]
+    Portal { stream: Arc<crate::pipewire_capture::PortalStream>, seen: u64, app: bool },
 }
 
 impl Source {
-    /// `(tela, janela)`: janela 0 = tela inteira.
-    fn open((screen, window): (u32, u32)) -> Result<Self> {
+    /// `(tela, janela, escolha)`: janela 0 = tela inteira. `escolha` muda para reabrir
+    /// o diálogo do sistema no Wayland.
+    fn open((screen, window, _pick): (u32, u32, u32), max: (u32, u32)) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if wayland() {
+            let app = window != 0;
+            let stream = crate::pipewire_capture::PortalStream::open(app, max)?;
+            return Ok(Self::Portal { stream, seen: 0, app });
+        }
+        let _ = max;
         if window != 0 {
             Ok(Self::Window(WindowSource::open(window)?))
         } else {
@@ -260,19 +319,50 @@ impl Source {
         }
     }
 
+    /// Compartilhando um app (se ele fechar, a transmissão para em vez de mostrar a tela).
+    fn is_app(&self) -> bool {
+        match self {
+            Self::Window(_) => true,
+            Self::Screen(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Portal { app, .. } => *app,
+        }
+    }
+
     fn capture(&mut self, wait: Duration, force: bool, max: (u32, u32)) -> Result<Option<Frame>> {
         match self {
             Self::Screen(s) => s.capture(wait, force, max),
             Self::Window(w) => w.capture(wait, force, max),
+            #[cfg(target_os = "linux")]
+            Self::Portal { stream, seen, .. } => {
+                stream.set_max(max);
+                // Espera um pouco por um frame novo (o PipeWire manda quando a tela muda).
+                let deadline = Instant::now() + wait;
+                loop {
+                    if stream.closed() {
+                        anyhow::bail!("{}", tr("Screen sharing was stopped by the system.", "O compartilhamento foi encerrado pelo sistema."));
+                    }
+                    if let Some(frame) = stream.frame(seen, false) {
+                        return Ok(Some(frame));
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(if force { stream.frame(seen, true) } else { None });
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
         }
     }
 }
 
-/// Janela de um app: GPU (Windows Graphics Capture) ou, se falhar, PrintWindow (xcap).
+/// Janela de um app. Windows: GPU (Windows Graphics Capture) ou PrintWindow.
+/// Linux/X11: memória compartilhada (MIT-SHM) ou o GetImage comum do xcap.
 struct WindowSource {
     id: u32,
     #[cfg(windows)]
     gpu: Option<crate::wgc::WindowCapture>,
+    #[cfg(target_os = "linux")]
+    shm: Option<crate::x11_capture::ShmCapture>,
     fallback: Option<xcap::Window>,
 }
 
@@ -291,7 +381,15 @@ impl WindowSource {
             }
             Ok(Self { id, gpu, fallback })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let shm = crate::x11_capture::ShmCapture::window(id).ok();
+            if shm.is_none() && fallback.is_none() {
+                anyhow::bail!("{}", tr("The shared app was closed.", "O app compartilhado foi fechado."));
+            }
+            Ok(Self { id, shm, fallback })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let fallback = Some(fallback.context(tr("The shared app was closed.", "O app compartilhado foi fechado."))?);
             Ok(Self { id, fallback })
@@ -317,7 +415,17 @@ impl WindowSource {
                 }
             }
         }
-        let _ = self.id;
+        #[cfg(target_os = "linux")]
+        if let Some(shm) = &mut self.shm {
+            let frame = shm.capture().map(|img| Arc::new(to_yuv(img.bgrx, img.width, img.height, img.pitch, true, max_w, max_h)));
+            return match frame {
+                Ok(frame) => Ok(Some(frame)),
+                // Minimizada ou fora da tela: sem imagem nova (a última é reenviada se preciso).
+                Err(_) if shm.window_alive() => Ok(None),
+                Err(_) => anyhow::bail!("janela fechada"),
+            };
+        }
+        let _ = (self.id, wait, force);
         let window = self.fallback.as_ref().context("janela fechada")?;
         let image = window.capture_image()?;
         let (w, h) = (image.width(), image.height());
@@ -325,13 +433,15 @@ impl WindowSource {
     }
 }
 
-/// Monitor inteiro: GPU (DXGI, rápido) ou GDI (funciona sempre, mais lento).
+/// Monitor inteiro. Windows: GPU (DXGI) ou GDI. Linux/X11: MIT-SHM ou GetImage.
 struct ScreenSource {
     monitor: xcap::Monitor,
     #[cfg(windows)]
     gpu: Option<crate::dxgi::Duplicator>,
     #[cfg(windows)]
     retry_gpu: Instant,
+    #[cfg(target_os = "linux")]
+    shm: Option<crate::x11_capture::ShmCapture>,
 }
 
 impl ScreenSource {
@@ -342,7 +452,15 @@ impl ScreenSource {
             let gpu = Self::open_gpu(&monitor);
             Ok(Self { monitor, gpu, retry_gpu: Instant::now() + Duration::from_secs(3) })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let shm = (|| {
+                let (x, y, w, h) = (monitor.x().ok()?, monitor.y().ok()?, monitor.width().ok()?, monitor.height().ok()?);
+                crate::x11_capture::ShmCapture::monitor(x, y, w, h).ok()
+            })();
+            Ok(Self { monitor, shm })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         Ok(Self { monitor })
     }
 
@@ -355,6 +473,7 @@ impl ScreenSource {
     /// `force`: precisa de uma imagem agora, mesmo que nada tenha mudado.
     fn capture(&mut self, wait: Duration, force: bool, max: (u32, u32)) -> Result<Option<Frame>> {
         let (max_w, max_h) = max;
+        let _ = (wait, force);
         #[cfg(windows)]
         {
             if self.gpu.is_none() && Instant::now() >= self.retry_gpu {
@@ -375,6 +494,13 @@ impl ScreenSource {
                         self.retry_gpu = Instant::now() + Duration::from_secs(1);
                     }
                 }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(shm) = &mut self.shm {
+            match shm.capture() {
+                Ok(img) => return Ok(Some(Arc::new(to_yuv(img.bgrx, img.width, img.height, img.pitch, true, max_w, max_h)))),
+                Err(_) => self.shm = None, // volta para o GetImage comum
             }
         }
         let image = self.monitor.capture_image()?;
@@ -470,6 +596,23 @@ fn thumbnail(src: &[u8], w: u32, h: u32) -> (usize, usize, Vec<u8>) {
         for x in 0..nw {
             let i = (row + x * w as usize / nw) * 4;
             rgba.extend_from_slice(&src[i..i + 4]);
+        }
+    }
+    (nw, nh, rgba)
+}
+
+/// Miniatura a partir de BGRX (captura do X11): troca vermelho e azul e põe alfa opaco.
+#[cfg(target_os = "linux")]
+fn thumbnail_bgrx(src: &[u8], w: u32, h: u32, pitch: usize) -> (usize, usize, Vec<u8>) {
+    let factor = (THUMB_W as f32 / w as f32).min(THUMB_H as f32 / h as f32).min(1.0);
+    let nw = ((w as f32 * factor) as usize).max(1);
+    let nh = ((h as f32 * factor) as usize).max(1);
+    let mut rgba = Vec::with_capacity(nw * nh * 4);
+    for y in 0..nh {
+        let row = (y * h as usize / nh) * pitch;
+        for x in 0..nw {
+            let i = row + (x * w as usize / nw) * 4;
+            rgba.extend_from_slice(&[src[i + 2], src[i + 1], src[i], 255]);
         }
     }
     (nw, nh, rgba)

@@ -50,6 +50,10 @@ pub struct ShareState {
     pub window_pid: Arc<AtomicU32>,
     /// Programas cujo som fica de fora no modo tela inteira (filtro de chat de voz).
     pub audio_filter: Arc<Mutex<Vec<String>>>,
+    /// Wayland, modo app: o app cujo som vai junto (escolhido pelo nome).
+    pub audio_app: Arc<Mutex<Option<String>>>,
+    /// Wayland: muda a cada "escolher de novo", para reabrir o diálogo do sistema.
+    pub pick: Arc<AtomicU32>,
     /// Qualidade: índice em video::RESOLUTIONS e fps. Também trocáveis ao vivo.
     pub res: Arc<AtomicU32>,
     pub fps: Arc<AtomicU32>,
@@ -130,6 +134,7 @@ pub async fn share(
         let ctl = video::VideoControl {
             screen: state.screen.clone(),
             window: state.window.clone(),
+            pick: state.pick.clone(),
             running: running.clone(),
             keyframe: keyframe.clone(),
             bitrate: bitrate.clone(),
@@ -154,21 +159,12 @@ pub async fn share(
     // Áudio é opcional: se falhar, a transmissão continua só com vídeo.
     let audio_note = {
         let (running, audio_tx) = (running.clone(), audio_tx.clone());
-        #[cfg(windows)]
-        let target = crate::proc_audio::AudioTarget {
+        let target = audio::AudioTarget {
             app_pid: state.window_pid.clone(),
+            app_name: state.audio_app.clone(),
             filter: state.audio_filter.clone(),
         };
-        let started = tokio::task::spawn_blocking(move || {
-            audio::start_capture(
-                source,
-                running,
-                audio_tx,
-                #[cfg(windows)]
-                target,
-            )
-        })
-        .await?;
+        let started = tokio::task::spawn_blocking(move || audio::start_capture(source, running, audio_tx, target)).await?;
         match started {
             Ok(audio::CaptureKind::WholePc) => format!(
                 " ({})",

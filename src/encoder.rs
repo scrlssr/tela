@@ -128,8 +128,12 @@ pub struct Encoded {
 
 /// O codificador em uso: GPU quando existe, senão CPU.
 pub enum VideoEncoder {
+    /// Windows: Media Foundation (NVENC / Quick Sync / AMF).
     #[cfg(windows)]
     Gpu(crate::mf::MfEncoder),
+    /// Linux: ffmpeg do sistema (NVENC / VA-API).
+    #[cfg(target_os = "linux")]
+    Ffmpeg(crate::ffmpeg_encoder::FfmpegEncoder),
     Cpu(SoftEncoder),
 }
 
@@ -140,6 +144,12 @@ impl VideoEncoder {
         if allow_gpu {
             if let Ok(gpu) = crate::mf::MfEncoder::new(w, h, fps, bitrate) {
                 return Ok(Self::Gpu(gpu));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if allow_gpu {
+            if let Ok(gpu) = crate::ffmpeg_encoder::FfmpegEncoder::new(w, h, fps, bitrate) {
+                return Ok(Self::Ffmpeg(gpu));
             }
         }
         let _ = allow_gpu;
@@ -154,6 +164,8 @@ impl VideoEncoder {
         match self {
             #[cfg(windows)]
             Self::Gpu(e) => format!("GPU ({})", e.name()),
+            #[cfg(target_os = "linux")]
+            Self::Ffmpeg(e) => format!("GPU ({})", e.name()),
             Self::Cpu(e) => format!("CPU ({} {})", e.threads, tr("cores", "núcleos")),
         }
     }
@@ -162,6 +174,8 @@ impl VideoEncoder {
         match self {
             #[cfg(windows)]
             Self::Gpu(e) => e.encode(frame, ts_ms, key),
+            #[cfg(target_os = "linux")]
+            Self::Ffmpeg(e) => e.encode(frame, ts_ms, key),
             Self::Cpu(e) => e.encode(frame, ts_ms, key),
         }
     }
@@ -170,6 +184,8 @@ impl VideoEncoder {
         match self {
             #[cfg(windows)]
             Self::Gpu(e) => e.set_bitrate(bps),
+            #[cfg(target_os = "linux")]
+            Self::Ffmpeg(e) => e.set_bitrate(bps),
             Self::Cpu(e) => e.set_bitrate(bps),
         }
     }

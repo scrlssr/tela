@@ -25,25 +25,15 @@ pub fn tr(en: &'static str, pt: &'static str) -> &'static str {
     }
 }
 
-fn config_file() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME"))?;
-    Some(std::path::Path::new(&base).join("tela").join("language.txt"))
-}
-
 /// Troca o idioma e salva a escolha para a próxima vez.
 pub fn set_lang(lang: Lang) {
     LANG.store(if lang == Lang::Pt { 1 } else { 0 }, Ordering::Relaxed);
-    if let Some(path) = config_file() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, if lang == Lang::Pt { "pt" } else { "en" });
-    }
+    crate::config::write("language.txt", if lang == Lang::Pt { "pt" } else { "en" });
 }
 
 /// Carrega o idioma salvo (inglês se nunca foi escolhido).
 pub fn load() {
-    let saved = config_file().and_then(|p| std::fs::read_to_string(p).ok());
+    let saved = crate::config::read("language.txt");
     let pt = saved.is_some_and(|s| s.trim() == "pt");
     LANG.store(if pt { 1 } else { 0 }, Ordering::Relaxed);
 }
