@@ -1,7 +1,7 @@
 //! Captura, codificação (H.264) e decodificação de vídeo.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -49,7 +49,6 @@ pub struct VideoPacket {
 type Frame = Arc<Yuv>;
 
 pub type ErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
-pub type InfoCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Uma tela disponível para transmitir, com miniatura RGBA para o seletor.
 pub struct ScreenInfo {
@@ -153,6 +152,31 @@ fn find_monitor(id: u32) -> Result<xcap::Monitor> {
     all.into_iter().nth(i).context(tr("no screen found", "nenhuma tela encontrada"))
 }
 
+/// Estatísticas da transmissão (painel "Stats"). Contadores acumulados: a interface
+/// lê a cada segundo e calcula as taxas pela diferença.
+#[derive(Default)]
+pub struct VideoStats {
+    /// Como a imagem é capturada (ex.: "GPU · DXGI Desktop Duplication").
+    pub capture: Mutex<String>,
+    /// Encoder em uso (ex.: "GPU (NVIDIA H.264 Encoder MFT)").
+    pub encoder: Mutex<String>,
+    pub gpu_encoder: AtomicBool,
+    pub width: AtomicU32,
+    pub height: AtomicU32,
+    /// Frames novos vindos da captura.
+    pub captured: AtomicU64,
+    /// Frames que viraram pacote H.264.
+    pub encoded: AtomicU64,
+    /// Frames perdidos: encoder ocupado ou descartados pelo controle de bitrate.
+    pub dropped: AtomicU64,
+    pub keyframes: AtomicU64,
+    /// Bytes de vídeo codificados.
+    pub bytes: AtomicU64,
+    /// Soma dos tempos (µs) de captura+conversão e de codificação.
+    pub capture_us: AtomicU64,
+    pub encode_us: AtomicU64,
+}
+
 /// Controles da transmissão compartilhados entre rede e vídeo.
 pub struct VideoControl {
     /// Id da tela escolhida; pode mudar durante a transmissão.
@@ -171,26 +195,22 @@ pub struct VideoControl {
     /// Índice em RESOLUTIONS e fps escolhidos; podem mudar durante a transmissão.
     pub res: Arc<AtomicU32>,
     pub fps: Arc<AtomicU32>,
+    pub stats: Arc<VideoStats>,
 }
 
 /// Inicia as threads de captura e de codificação (separadas, para trabalharem em paralelo).
 /// Elas param quando `running` vira false. Bloqueia só até a captura inicializar.
 /// `on_encoder` recebe o nome do codificador em uso (GPU ou CPU).
-pub fn start_capture(
-    ctl: VideoControl,
-    tx: broadcast::Sender<Arc<VideoPacket>>,
-    on_error: ErrorCallback,
-    on_encoder: InfoCallback,
-) -> Result<()> {
+pub fn start_capture(ctl: VideoControl, tx: broadcast::Sender<Arc<VideoPacket>>, on_error: ErrorCallback) -> Result<()> {
     let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(1);
     let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
 
     let capture_tx = tx.clone();
     let capture_err = on_error.clone();
-    let capture_ctl = (ctl.screen, ctl.window, ctl.pick, ctl.running, ctl.keyframe.clone(), ctl.res, ctl.fps.clone());
+    let capture_ctl = (ctl.screen, ctl.window, ctl.pick, ctl.running, ctl.keyframe.clone(), ctl.res, ctl.fps.clone(), ctl.stats.clone());
     std::thread::spawn(move || capture_loop(capture_ctl, capture_tx, frame_tx, init_tx, capture_err));
-    let encode_ctl = (ctl.keyframe, ctl.bitrate, ctl.base_bitrate, ctl.fps);
-    std::thread::spawn(move || encode_loop(frame_rx, encode_ctl, tx, on_error, on_encoder));
+    let encode_ctl = (ctl.keyframe, ctl.bitrate, ctl.base_bitrate, ctl.fps, ctl.stats);
+    std::thread::spawn(move || encode_loop(frame_rx, encode_ctl, tx, on_error));
 
     init_rx
         .recv()
@@ -205,10 +225,11 @@ type CaptureCtl = (
     Arc<AtomicBool>,
     Arc<AtomicU32>,
     Arc<AtomicU32>,
+    Arc<VideoStats>,
 );
 
 fn capture_loop(
-    (screen, window, pick, running, keyframe, res, fps): CaptureCtl,
+    (screen, window, pick, running, keyframe, res, fps, stats): CaptureCtl,
     video_tx: broadcast::Sender<Arc<VideoPacket>>,
     frame_tx: mpsc::SyncSender<Frame>,
     init: mpsc::Sender<Result<()>>,
@@ -256,6 +277,11 @@ fn capture_loop(
         }
 
         let need_key = keyframe.load(Ordering::Relaxed);
+        let method = source.method();
+        if *stats.capture.lock().unwrap() != method {
+            *stats.capture.lock().unwrap() = method.to_string();
+        }
+        let captured_at = Instant::now();
         let fresh = match source.capture(frame_time, need_key && last.is_none(), max_size) {
             Ok(fresh) => fresh,
             Err(_) if source.is_app() => {
@@ -266,6 +292,8 @@ fn capture_loop(
         };
         let frame = match fresh {
             Some(frame) => {
+                stats.captured.fetch_add(1, Ordering::Relaxed);
+                stats.capture_us.fetch_add(captured_at.elapsed().as_micros() as u64, Ordering::Relaxed);
                 last = Some(frame.clone());
                 Some(frame)
             }
@@ -274,7 +302,9 @@ fn capture_loop(
         };
         if let Some(frame) = frame {
             // Se o encoder ainda está ocupado, descarta o frame (mantém a latência baixa).
-            let _ = frame_tx.try_send(frame);
+            if frame_tx.try_send(frame).is_err() {
+                stats.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if let Some(rest) = frame_time.checked_sub(start.elapsed()) {
             std::thread::sleep(rest);
@@ -316,6 +346,34 @@ impl Source {
             Ok(Self::Window(WindowSource::open(window)?))
         } else {
             Ok(Self::Screen(ScreenSource::open(screen)?))
+        }
+    }
+
+    /// Como a imagem está sendo capturada agora (para o painel de estatísticas).
+    fn method(&self) -> &'static str {
+        match self {
+            #[cfg(windows)]
+            Self::Screen(s) if s.gpu.is_some() => "GPU · DXGI Desktop Duplication",
+            #[cfg(windows)]
+            Self::Screen(_) => "CPU · GDI",
+            #[cfg(target_os = "linux")]
+            Self::Screen(s) if s.shm.is_some() => "X11 · MIT-SHM",
+            #[cfg(target_os = "linux")]
+            Self::Screen(_) => "X11 · GetImage",
+            #[cfg(not(any(windows, target_os = "linux")))]
+            Self::Screen(_) => "xcap",
+            #[cfg(windows)]
+            Self::Window(w) if w.gpu.is_some() => "GPU · Windows Graphics Capture",
+            #[cfg(windows)]
+            Self::Window(_) => "CPU · PrintWindow",
+            #[cfg(target_os = "linux")]
+            Self::Window(w) if w.shm.is_some() => "X11 · MIT-SHM (window)",
+            #[cfg(target_os = "linux")]
+            Self::Window(_) => "X11 · GetImage (window)",
+            #[cfg(not(any(windows, target_os = "linux")))]
+            Self::Window(_) => "xcap (window)",
+            #[cfg(target_os = "linux")]
+            Self::Portal { .. } => "Wayland · portal + PipeWire",
         }
     }
 
@@ -509,14 +567,13 @@ impl ScreenSource {
     }
 }
 
-type EncodeCtl = (Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>, Arc<AtomicU32>);
+type EncodeCtl = (Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>, Arc<AtomicU32>, Arc<VideoStats>);
 
 fn encode_loop(
     frames: mpsc::Receiver<Frame>,
-    (keyframe, bitrate, base_bitrate, fps_choice): EncodeCtl,
+    (keyframe, bitrate, base_bitrate, fps_choice, stats): EncodeCtl,
     tx: broadcast::Sender<Arc<VideoPacket>>,
     on_error: ErrorCallback,
-    on_encoder: InfoCallback,
 ) {
     let mut encoder: Option<VideoEncoder> = None;
     let mut size = (0, 0);
@@ -537,7 +594,10 @@ fn encode_loop(
             drop(encoder.take()); // libera o encoder antigo (e a GPU) antes de criar o novo
             match VideoEncoder::new(frame.w, frame.h, wanted_fps, bps, allow_gpu) {
                 Ok(e) => {
-                    on_encoder(format!("{} · {}×{} · {} fps", e.name(), frame.w, frame.h, wanted_fps));
+                    *stats.encoder.lock().unwrap() = e.name();
+                    stats.gpu_encoder.store(e.is_gpu(), Ordering::Relaxed);
+                    stats.width.store(frame.w, Ordering::Relaxed);
+                    stats.height.store(frame.h, Ordering::Relaxed);
                     encoder = Some(e);
                     size = (frame.w, frame.h);
                     fps = wanted_fps;
@@ -562,15 +622,22 @@ fn encode_loop(
         }
         // Horário real de cada frame: o controle de bitrate depende dele.
         let ts = t0.elapsed().as_millis() as u64;
-        match enc.encode(&frame, ts, key) {
+        let started = Instant::now();
+        let result = enc.encode(&frame, ts, key);
+        stats.encode_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        match result {
             Ok(Some(packet)) => {
+                stats.encoded.fetch_add(1, Ordering::Relaxed);
+                stats.bytes.fetch_add(packet.data.len() as u64, Ordering::Relaxed);
                 if packet.key {
+                    stats.keyframes.fetch_add(1, Ordering::Relaxed);
                     last_key = Instant::now();
                     force_key = false;
                 }
                 let _ = tx.send(Arc::new(VideoPacket { key: packet.key, data: packet.data }));
             }
             Ok(None) => {
+                stats.dropped.fetch_add(1, Ordering::Relaxed);
                 if key {
                     force_key = true; // o keyframe pedido ainda não saiu
                 }
@@ -618,17 +685,27 @@ fn thumbnail_bgrx(src: &[u8], w: u32, h: u32, pitch: usize) -> (usize, usize, Ve
     (nw, nh, rgba)
 }
 
+/// Estatísticas de quem assiste: frames decodificados e tempo (µs) gasto.
+#[derive(Default)]
+pub struct DecodeStats {
+    pub decoded: AtomicU64,
+    pub decode_us: AtomicU64,
+}
+
 /// Decodifica pacotes H.264 até o canal fechar. Roda numa thread própria
 /// (o decoder do OpenH264 não pode mudar de thread).
 pub fn decode_loop(
     mut packets: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    stats: Arc<DecodeStats>,
     mut on_frame: impl FnMut(eframe::egui::ColorImage),
 ) -> Result<()> {
     use eframe::egui::{Color32, ColorImage};
     let mut decoder = Decoder::new()?;
     while let Some(packet) = packets.blocking_recv() {
         // Um pacote corrompido não derruba a sessão: o próximo keyframe corrige a imagem.
-        if let Ok(Some(yuv)) = decoder.decode(&packet) {
+        let started = Instant::now();
+        let decoded = decoder.decode(&packet);
+        if let Ok(Some(yuv)) = decoded {
             let (w, h) = yuv.dimensions();
             // Converte direto para o formato da textura, aqui nesta thread: a interface
             // só envia para a GPU (importante em 1440p/4K).
@@ -636,6 +713,8 @@ pub fn decode_loop(
             // Color32 é #[repr(C)] [u8; 4] em RGBA; alfa 255 = já pré-multiplicado.
             let bytes = unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), w * h * 4) };
             yuv.write_rgba8(bytes);
+            stats.decode_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            stats.decoded.fetch_add(1, Ordering::Relaxed);
             on_frame(ColorImage { size: [w, h], pixels });
         }
     }

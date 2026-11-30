@@ -35,6 +35,68 @@ pub async fn make_endpoint() -> Result<Endpoint> {
     Ok(endpoint)
 }
 
+// ───────────────────────────── estatísticas ─────────────────────────────
+
+/// Estatísticas de quem transmite, atualizadas a cada segundo (painel "Stats").
+#[derive(Clone, Default)]
+pub struct ShareStats {
+    pub encoder: String,
+    pub gpu: bool,
+    pub capture: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps_target: u32,
+    pub capture_fps: f32,
+    pub encode_fps: f32,
+    pub dropped_fps: f32,
+    pub capture_ms: f32,
+    pub encode_ms: f32,
+    pub bitrate_target: u32,
+    pub bitrate_actual: u32,
+    pub keyframes: u64,
+    pub audio: String,
+    pub viewers: Vec<ViewerStats>,
+}
+
+/// Conexão com um espectador.
+#[derive(Clone)]
+pub struct ViewerStats {
+    pub id: String,
+    pub route: LinkKind,
+    pub rtt_ms: u32,
+    /// Pacotes perdidos no caminho, em % do que foi enviado.
+    pub loss_pct: f32,
+    /// Upload para este espectador (vídeo + áudio + controle), em bits/s.
+    pub upload_bps: u32,
+}
+
+/// Estatísticas de quem assiste, a cada segundo.
+#[derive(Clone, Default)]
+pub struct WatchStats {
+    pub bitrate_bps: u32,
+    pub decode_fps: f32,
+    pub decode_ms: f32,
+    pub rtt_ms: u32,
+    pub route: Option<LinkKind>,
+    pub audio_pps: f32,
+}
+
+/// Rota da conexão com `id` (direta ou por servidor) e a latência, se conhecida.
+fn link_kind(endpoint: &Endpoint, id: NodeId) -> (LinkKind, Option<u128>) {
+    match endpoint.remote_info(id) {
+        Some(info) => (
+            match info.conn_type {
+                ConnectionType::Direct(_) => LinkKind::Direct,
+                ConnectionType::Mixed(..) => LinkKind::Mixed,
+                ConnectionType::Relay(_) => LinkKind::Relay,
+                ConnectionType::None => LinkKind::Unknown,
+            },
+            info.latency.map(|l| l.as_millis()),
+        ),
+        None => (LinkKind::Unknown, None),
+    }
+}
+
 // ───────────────────────────── compartilhar ─────────────────────────────
 
 /// Estado compartilhado entre a interface e a transmissão.
@@ -117,7 +179,8 @@ pub async fn share(
     let bitrate = Arc::new(AtomicU32::new(START_BITRATE));
     let base_bitrate = Arc::new(AtomicU32::new(START_BITRATE));
     let congestion = Arc::new(AtomicU32::new(0));
-    let encoder_name = Arc::new(Mutex::new(String::new()));
+    let stats = Arc::new(video::VideoStats::default());
+    let audio_label = Arc::new(Mutex::new(String::new()));
     // Um encoder, vários espectadores: cada pacote é codificado uma vez e distribuído.
     let (video_tx, _) = broadcast::channel::<Arc<VideoPacket>>(32);
     let (audio_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(64);
@@ -125,10 +188,6 @@ pub async fn share(
     let on_error: video::ErrorCallback = {
         let n = n.clone();
         Arc::new(move |e| n.emit(Event::Ended(Some(e))))
-    };
-    let on_encoder: video::InfoCallback = {
-        let name = encoder_name.clone();
-        Arc::new(move |e| *name.lock().unwrap() = e)
     };
     {
         let ctl = video::VideoControl {
@@ -141,20 +200,24 @@ pub async fn share(
             base_bitrate: base_bitrate.clone(),
             res: state.res.clone(),
             fps: state.fps.clone(),
+            stats: stats.clone(),
         };
         let video_tx = video_tx.clone();
-        tokio::task::spawn_blocking(move || video::start_capture(ctl, video_tx, on_error, on_encoder)).await??;
+        tokio::task::spawn_blocking(move || video::start_capture(ctl, video_tx, on_error)).await??;
     }
 
-    tokio::spawn(rate_control(
-        running.clone(),
-        bitrate.clone(),
+    tokio::spawn(rate_control(RateControl {
+        running: running.clone(),
+        bitrate: bitrate.clone(),
         base_bitrate,
-        congestion.clone(),
-        encoder_name,
-        video_tx.clone(),
-        n.clone(),
-    ));
+        congestion: congestion.clone(),
+        stats,
+        audio_label: audio_label.clone(),
+        state: state.clone(),
+        endpoint: endpoint.clone(),
+        video_tx: video_tx.clone(),
+        n: n.clone(),
+    }));
 
     // Áudio é opcional: se falhar, a transmissão continua só com vídeo.
     let audio_note = {
@@ -165,6 +228,13 @@ pub async fn share(
             filter: state.audio_filter.clone(),
         };
         let started = tokio::task::spawn_blocking(move || audio::start_capture(source, running, audio_tx, target)).await?;
+        *audio_label.lock().unwrap() = match &started {
+            Ok(audio::CaptureKind::PerApp) if cfg!(windows) => tr("Computer sound · per app (WASAPI)", "Som do computador · por app (WASAPI)").to_string(),
+            Ok(audio::CaptureKind::PerApp) => tr("Computer sound · per app (PulseAudio/PipeWire)", "Som do computador · por app (PulseAudio/PipeWire)").to_string(),
+            Ok(audio::CaptureKind::WholePc) => tr("Computer sound · whole PC (loopback)", "Som do computador · PC inteiro (loopback)").to_string(),
+            Ok(audio::CaptureKind::Other) => source.label().to_string(),
+            Err(_) => tr("Unavailable", "Indisponível").to_string(),
+        };
         match started {
             Ok(audio::CaptureKind::WholePc) => format!(
                 " ({})",
@@ -240,15 +310,22 @@ const DROP_BACKLOG: usize = 15;
 /// Ajuste de bitrate no estilo do WebRTC (AIMD): corta rápido quando algum espectador
 /// congestiona e sobe devagar enquanto a rede aguenta. Assim a imagem fica um pouco
 /// mais leve numa rede ruim, em vez de travar e acumular atraso.
-async fn rate_control(
+struct RateControl {
     running: Arc<AtomicBool>,
     bitrate: Arc<AtomicU32>,
     base_bitrate: Arc<AtomicU32>,
     congestion: Arc<AtomicU32>,
-    encoder_name: Arc<Mutex<String>>,
+    stats: Arc<video::VideoStats>,
+    audio_label: Arc<Mutex<String>>,
+    state: Arc<ShareState>,
+    endpoint: Endpoint,
     video_tx: broadcast::Sender<Arc<VideoPacket>>,
     n: Notifier,
-) {
+}
+
+async fn rate_control(rc: RateControl) {
+    let RateControl { running, bitrate, base_bitrate, congestion, stats, audio_label, state, endpoint, video_tx, n } = rc;
+    let mut publisher = StatsPublisher::default();
     let tick = std::time::Duration::from_millis(500);
     let mut last_cut = std::time::Instant::now();
     let mut ticks = 0u32;
@@ -274,12 +351,86 @@ async fn rate_control(
 
         ticks += 1;
         if ticks % 2 == 0 {
-            let name = encoder_name.lock().unwrap().clone();
-            if !name.is_empty() {
-                let mbps = bitrate.load(Ordering::Relaxed) as f64 / 1e6;
-                n.emit(Event::ShareInfo(format!("{name} · {mbps:.1} Mbps")));
-            }
+            let fps_target = match state.fps.load(Ordering::Relaxed) {
+                0 => 30,
+                f => f,
+            };
+            let snapshot = publisher.snapshot(&stats, &state, &endpoint, bitrate.load(Ordering::Relaxed), fps_target);
+            let mut snapshot = snapshot;
+            snapshot.audio = audio_label.lock().unwrap().clone();
+            n.emit(Event::ShareStats(snapshot));
         }
+    }
+}
+
+/// Guarda os contadores do segundo anterior para calcular as taxas.
+#[derive(Default)]
+struct StatsPublisher {
+    at: Option<std::time::Instant>,
+    captured: u64,
+    encoded: u64,
+    dropped: u64,
+    bytes: u64,
+    capture_us: u64,
+    encode_us: u64,
+    sent: HashMap<NodeId, u64>,
+}
+
+impl StatsPublisher {
+    fn snapshot(&mut self, s: &video::VideoStats, state: &ShareState, endpoint: &Endpoint, target: u32, fps_target: u32) -> ShareStats {
+        let now = std::time::Instant::now();
+        let secs = self.at.map_or(1.0, |t| now.duration_since(t).as_secs_f32().max(0.1));
+        self.at = Some(now);
+        let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        let (captured, encoded, dropped, bytes) = (load(&s.captured), load(&s.encoded), load(&s.dropped), load(&s.bytes));
+        let (capture_us, encode_us) = (load(&s.capture_us), load(&s.encode_us));
+        let d_captured = captured - self.captured;
+        let d_encoded = encoded - self.encoded;
+        let per_frame = |us: u64, frames: u64| if frames == 0 { 0.0 } else { us as f32 / frames as f32 / 1000.0 };
+        let out = ShareStats {
+            encoder: s.encoder.lock().unwrap().clone(),
+            gpu: s.gpu_encoder.load(Ordering::Relaxed),
+            capture: s.capture.lock().unwrap().clone(),
+            width: s.width.load(Ordering::Relaxed),
+            height: s.height.load(Ordering::Relaxed),
+            fps_target,
+            capture_fps: d_captured as f32 / secs,
+            encode_fps: d_encoded as f32 / secs,
+            dropped_fps: (dropped - self.dropped) as f32 / secs,
+            capture_ms: per_frame(capture_us - self.capture_us, d_captured),
+            encode_ms: per_frame(encode_us - self.encode_us, (d_encoded + dropped - self.dropped).max(d_encoded)),
+            bitrate_target: target,
+            bitrate_actual: ((bytes - self.bytes) as f32 * 8.0 / secs) as u32,
+            keyframes: load(&s.keyframes),
+            audio: String::new(),
+            viewers: self.viewers(state, endpoint, secs),
+        };
+        (self.captured, self.encoded, self.dropped, self.bytes) = (captured, encoded, dropped, bytes);
+        (self.capture_us, self.encode_us) = (capture_us, encode_us);
+        out
+    }
+
+    fn viewers(&mut self, state: &ShareState, endpoint: &Endpoint, secs: f32) -> Vec<ViewerStats> {
+        let conns: Vec<(NodeId, Connection)> =
+            state.viewers.lock().unwrap().iter().map(|(id, (_, c))| (*id, c.clone())).collect();
+        let mut list = Vec::new();
+        let mut sent = HashMap::new();
+        for (id, conn) in conns {
+            let st = conn.stats();
+            let tx = st.udp_tx.bytes;
+            let prev = self.sent.get(&id).copied().unwrap_or(tx);
+            sent.insert(id, tx);
+            let loss_pct = if st.path.sent_packets == 0 { 0.0 } else { st.path.lost_packets as f32 * 100.0 / st.path.sent_packets as f32 };
+            list.push(ViewerStats {
+                id: id.to_string(),
+                route: link_kind(endpoint, id).0,
+                rtt_ms: conn.rtt().as_millis() as u32,
+                loss_pct,
+                upload_bps: ((tx.saturating_sub(prev)) as f32 * 8.0 / secs) as u32,
+            });
+        }
+        self.sent = sent;
+        list
     }
 }
 
@@ -362,21 +513,38 @@ pub async fn watch(endpoint: Endpoint, sharer: NodeId, volume: Arc<AtomicU32>, n
     )?;
     n.status(tr("Connected. Waiting for the stream...", "Conectado. Aguardando a transmissão..."));
 
-    // Mostra se a conexão é direta ou passa por um relay (bem mais lento).
+    // Contadores de quem assiste (painel "Stats").
+    let video_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let audio_packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let decode_stats = Arc::new(video::DecodeStats::default());
+
+    // A cada segundo: rota (direta ou por servidor), latência e as estatísticas.
     let link_task = {
-        let (endpoint, n) = (endpoint.clone(), n.clone());
+        let (endpoint, n, conn) = (endpoint.clone(), n.clone(), conn.clone());
+        let (video_bytes, audio_packets, decode_stats) = (video_bytes.clone(), audio_packets.clone(), decode_stats.clone());
         async move {
+            let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+            let mut last = (0u64, 0u64, 0u64, 0u64);
+            let mut at = std::time::Instant::now();
             loop {
-                if let Some(info) = endpoint.remote_info(sharer) {
-                    let latency = info.latency.map(|l| l.as_millis());
-                    n.emit(Event::Link(match info.conn_type {
-                        ConnectionType::Direct(_) => LinkKind::Direct,
-                        ConnectionType::Mixed(..) => LinkKind::Mixed,
-                        ConnectionType::Relay(_) => LinkKind::Relay,
-                        ConnectionType::None => LinkKind::Unknown,
-                    }, latency));
-                }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let (route, latency) = link_kind(&endpoint, sharer);
+                if route != LinkKind::Unknown {
+                    n.emit(Event::Link(route, latency));
+                }
+                let secs = at.elapsed().as_secs_f32().max(0.1);
+                at = std::time::Instant::now();
+                let now = (load(&video_bytes), load(&audio_packets), load(&decode_stats.decoded), load(&decode_stats.decode_us));
+                let frames = now.2 - last.2;
+                n.emit(Event::WatchStats(WatchStats {
+                    bitrate_bps: ((now.0 - last.0) as f32 * 8.0 / secs) as u32,
+                    decode_fps: frames as f32 / secs,
+                    decode_ms: if frames == 0 { 0.0 } else { (now.3 - last.3) as f32 / frames as f32 / 1000.0 },
+                    rtt_ms: conn.rtt().as_millis() as u32,
+                    route: (route != LinkKind::Unknown).then_some(route),
+                    audio_pps: (now.1 - last.1) as f32 / secs,
+                }));
+                last = now;
             }
         }
     };
@@ -388,6 +556,7 @@ pub async fn watch(endpoint: Endpoint, sharer: NodeId, volume: Arc<AtomicU32>, n
             _ => None, // sem saída de áudio: segue só com vídeo
         };
         while let Ok(datagram) = audio_conn.read_datagram().await {
+            audio_packets.fetch_add(1, Ordering::Relaxed);
             if let Some(player) = &player {
                 let _ = player.try_send(datagram.to_vec());
             }
@@ -400,7 +569,7 @@ pub async fn watch(endpoint: Endpoint, sharer: NodeId, volume: Arc<AtomicU32>, n
         let (packet_tx, packet_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
         let frames = n.clone();
         let decoder = tokio::task::spawn_blocking(move || {
-            video::decode_loop(packet_rx, |image| frames.emit(Event::Frame(image)))
+            video::decode_loop(packet_rx, decode_stats, |image| frames.emit(Event::Frame(image)))
         });
 
         let mut len_buf = [0u8; 4];
@@ -414,6 +583,7 @@ pub async fn watch(endpoint: Endpoint, sharer: NodeId, volume: Arc<AtomicU32>, n
             }
             let mut packet = vec![0u8; len];
             recv.read_exact(&mut packet).await?;
+            video_bytes.fetch_add(len as u64 + 4, Ordering::Relaxed);
             if packet_tx.send(packet).await.is_err() {
                 break;
             }

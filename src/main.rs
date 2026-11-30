@@ -109,7 +109,9 @@ pub enum Event {
     /// Tipo de conexão com quem transmite, e a latência em ms.
     Link(LinkKind, Option<u128>),
     /// Codificador em uso e bitrate atual (quem transmite).
-    ShareInfo(String),
+    ShareStats(net::ShareStats),
+    /// Estatísticas de quem assiste.
+    WatchStats(net::WatchStats),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -228,7 +230,10 @@ struct App {
     /// Wayland, modo app: apps tocando som e o escolhido (None = todos, com o filtro).
     audio_apps: Vec<String>,
     audio_app_choice: Option<String>,
-    share_info: String,
+    share_stats: Option<net::ShareStats>,
+    watch_stats: Option<net::WatchStats>,
+    /// Painel de estatísticas aberto (nos dois lados).
+    stats_open: bool,
     /// Qualidade escolhida: índice em video::RESOLUTIONS e fps.
     res_choice: u32,
     fps_choice: u32,
@@ -298,7 +303,9 @@ impl App {
             filter_search: String::new(),
             audio_apps: Vec::new(),
             audio_app_choice: None,
-            share_info: String::new(),
+            share_stats: None,
+            watch_stats: None,
+            stats_open: false,
             res_choice: 1, // 1080p
             fps_choice: 30,
             peer_input: String::new(),
@@ -492,7 +499,7 @@ impl App {
             n.emit(Event::Ended(result.err().map(|e| format!("{e:#}"))));
         }));
         self.viewers.clear();
-        self.share_info.clear();
+        self.share_stats = None;
         self.mode = Mode::Sharing;
         self.set_status(tr("Starting capture...", "Iniciando captura..."), false);
     }
@@ -515,6 +522,7 @@ impl App {
         }));
         self.frame_times.clear();
         self.link = None;
+        self.watch_stats = None;
         self.mode = Mode::Watching;
     }
 
@@ -570,7 +578,8 @@ impl App {
                         None => self.end_session(tr("Session ended.", "Sessão encerrada.").into(), false),
                     }
                 }
-                Event::ShareInfo(info) if self.mode == Mode::Sharing => self.share_info = info,
+                Event::ShareStats(s) if self.mode == Mode::Sharing => self.share_stats = Some(s),
+                Event::WatchStats(s) if self.mode == Mode::Watching => self.watch_stats = Some(s),
                 Event::Screens(result) => self.on_screens(ctx, result),
                 Event::Windows(result) => self.on_windows(ctx, result),
                 Event::AudioApps(apps) => self.audio_apps = apps,
@@ -889,6 +898,9 @@ impl App {
     fn share_page(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
+            if self.mode == Mode::Sharing && self.stats_open {
+                self.stats_card(ui);
+            }
             self.screen_card(ui);
             self.invite_card(ui);
             self.quality_card(ui);
@@ -1226,10 +1238,27 @@ impl App {
                 Mode::Sharing => {
                     pill(ui, tr("LIVE", "AO VIVO"), RED, Color32::WHITE, true);
                     ui.label(RichText::new(format!("{} {}", self.viewers.len(), tr("watching", "assistindo"))).strong().color(TEXT));
-                    if !self.share_info.is_empty() {
-                        ui.label(RichText::new(&self.share_info).size(12.5).color(FAINT)).on_hover_text(
-                            tr("GPU: uses the graphics card's video encoder (NVENC, Quick Sync or AMF). CPU: fallback when there's no GPU encoder. The bitrate adapts to your viewers' network on its own.", "GPU: usa o encoder de vídeo da placa (NVENC, Quick Sync ou AMF). CPU: reserva, quando não há encoder na GPU. O bitrate se ajusta sozinho à rede de quem assiste."),
-                        );
+                    if let Some(s) = &self.share_stats {
+                        if !s.encoder.is_empty() {
+                            let (label, color) = if s.gpu { ("GPU", GREEN) } else { ("CPU", AMBER) };
+                            pill(ui, label, color.gamma_multiply(0.25), color, false);
+                            let summary = format!(
+                                "H.264 · {}×{} · {:.0} fps · {:.1} Mbps",
+                                s.width,
+                                s.height,
+                                s.encode_fps,
+                                s.bitrate_actual as f64 / 1e6
+                            );
+                            ui.label(RichText::new(summary).size(12.5).color(MUTED)).on_hover_text(s.encoder.as_str());
+                        }
+                    }
+                    let stats = Button::new(tr("Stats", "Estatísticas"))
+                        .icon(Icon::Activity)
+                        .size(Size::Small)
+                        .active(self.stats_open)
+                        .tooltip(tr("Codec, encoder, capture, frame rate, bitrate and each viewer's connection", "Codec, encoder, captura, fps, bitrate e a conexão de cada espectador"));
+                    if stats.show(ui).clicked() {
+                        self.stats_open = !self.stats_open;
                     }
                 }
                 _ => {
@@ -1271,6 +1300,7 @@ impl App {
     /// pixel do vídeo ocupa exatamente um pixel do monitor (o mais nítido possível).
     fn draw_stream(&mut self, ui: &mut egui::Ui) {
         let Some(texture) = self.texture.clone() else { return };
+        let origin = ui.max_rect().min;
         let ppp = ui.ctx().pixels_per_point();
         // Tamanho em "pontos" que dá 1 pixel de vídeo = 1 pixel físico, mesmo com a
         // escala do Windows em 125%/150% (antes a imagem era ampliada e borrava).
@@ -1308,6 +1338,134 @@ impl App {
             let on = !self.fullscreen;
             self.set_fullscreen(ui.ctx(), on);
         }
+        if self.stats_open {
+            self.watch_overlay(ui.ctx(), origin + egui::vec2(14.0, 14.0), texture.size());
+        }
+    }
+
+    /// Painel translúcido por cima do vídeo com as estatísticas de quem assiste.
+    fn watch_overlay(&self, ctx: &egui::Context, pos: egui::Pos2, [w, h]: [usize; 2]) {
+        let s = self.watch_stats.clone().unwrap_or_default();
+        egui::Area::new(egui::Id::new("estatisticas_video"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_black_alpha(200))
+                    .rounding(10.0)
+                    .inner_margin(egui::Margin::same(12.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(tr("Stream stats", "Estatísticas")).strong().color(TEXT));
+                        ui.add_space(2.0);
+                        egui::Grid::new("estatisticas_video_grade").num_columns(2).spacing([18.0, 4.0]).show(ui, |ui| {
+                            stat(ui, tr("Codec", "Codec"), "H.264".into());
+                            stat(ui, tr("Decoder", "Decodificador"), "OpenH264 · CPU".into());
+                            stat(ui, tr("Resolution", "Resolução"), format!("{w}×{h}").into());
+                            let fps = self.frame_times.len();
+                            stat(ui, tr("Frame rate", "Fluidez"), format!("{fps} fps").into());
+                            stat(ui, tr("Decode time", "Decodificação"), format!("{:.1} ms", s.decode_ms).into());
+                            stat(ui, tr("Bitrate", "Bitrate"), format!("{:.2} Mbps", s.bitrate_bps as f64 / 1e6).into());
+                            stat(ui, tr("Latency", "Latência"), latency_text(s.rtt_ms));
+                            let route = match s.route.or(self.link.map(|l| l.0)) {
+                                Some(kind) => {
+                                    let (text, color) = link_label(kind);
+                                    RichText::new(text).color(color)
+                                }
+                                None => RichText::new("—").color(FAINT),
+                            };
+                            stat(ui, tr("Route", "Rota"), route);
+                            stat(ui, tr("Audio", "Áudio"), format!("Opus · {:.0} {}", s.audio_pps, tr("packets/s", "pacotes/s")).into());
+                        });
+                    });
+            });
+    }
+
+    /// Card de estatísticas de quem transmite (aberto pelo botão "Estatísticas").
+    fn stats_card(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.share_stats.clone() else {
+            ui.spinner();
+            return;
+        };
+        card(ui, tr("Stream stats", "Estatísticas da transmissão"), tr("Updated every second.", "Atualizadas a cada segundo."), |_| {}, |ui| {
+            ui.columns(2, |cols| {
+                // ── Vídeo ──
+                let ui = &mut cols[0];
+                ui.label(RichText::new(tr("VIDEO", "VÍDEO")).size(11.5).strong().color(FAINT));
+                egui::Grid::new("estatisticas_envio").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+                    stat(ui, tr("Codec", "Codec"), "H.264 · Baseline".into());
+                    let (badge, color) = if s.gpu { ("GPU", GREEN) } else { ("CPU", AMBER) };
+                    ui.label(RichText::new(tr("Encoder", "Codificador")).color(MUTED));
+                    ui.horizontal(|ui| {
+                        pill(ui, badge, color.gamma_multiply(0.25), color, false);
+                        let name = s.encoder.split(" (").nth(1).map(|n| n.trim_end_matches(')')).unwrap_or(&s.encoder);
+                        ui.label(RichText::new(name).color(TEXT));
+                    });
+                    ui.end_row();
+                    let capture_color = if s.capture.starts_with("GPU") || s.capture.contains("MIT-SHM") || s.capture.contains("PipeWire") { GREEN } else { AMBER };
+                    stat(ui, tr("Capture", "Captura"), RichText::new(&s.capture).color(capture_color));
+                    stat(ui, tr("Output", "Saída"), format!("{}×{}", s.width, s.height).into());
+                    let ratio = s.encode_fps / s.fps_target.max(1) as f32;
+                    let fps_color = if ratio >= 0.9 { GREEN } else if ratio >= 0.6 { AMBER } else { MUTED };
+                    ui.label(RichText::new(tr("Frame rate", "Fluidez")).color(MUTED));
+                    ui.label(RichText::new(format!("{:.0} / {} fps", s.encode_fps, s.fps_target)).color(fps_color)).on_hover_text(tr(
+                        "Frames sent per second / target. It's normal for it to drop when the screen isn't changing: only changes are sent.",
+                        "Frames enviados por segundo / alvo. É normal cair quando a tela está parada: só as mudanças são enviadas.",
+                    ));
+                    ui.end_row();
+                    stat(ui, tr("Captured", "Capturados"), format!("{:.0} fps", s.capture_fps).into());
+                    let dropped_color = if s.dropped_fps >= 1.0 { AMBER } else { TEXT };
+                    ui.label(RichText::new(tr("Dropped", "Descartados")).color(MUTED));
+                    ui.label(RichText::new(format!("{:.0} /s", s.dropped_fps)).color(dropped_color)).on_hover_text(tr(
+                        "Frames skipped because the encoder was busy or the bitrate limit was reached.",
+                        "Frames pulados porque o codificador estava ocupado ou o limite de bitrate foi atingido.",
+                    ));
+                    ui.end_row();
+                    stat(ui, tr("Capture time", "Tempo de captura"), format!("{:.1} ms", s.capture_ms).into());
+                    let budget = 1000.0 / s.fps_target.max(1) as f32;
+                    let enc_color = if s.encode_ms <= budget * 0.5 { GREEN } else if s.encode_ms <= budget { AMBER } else { RED };
+                    ui.label(RichText::new(tr("Encode time", "Tempo de codificação")).color(MUTED));
+                    ui.label(RichText::new(format!("{:.1} ms", s.encode_ms)).color(enc_color))
+                        .on_hover_text(format!("{} {:.1} ms", tr("Budget per frame:", "Limite por frame:"), budget));
+                    ui.end_row();
+                    ui.label(RichText::new("Bitrate").color(MUTED));
+                    ui.label(RichText::new(format!("{:.1} / {:.1} Mbps", s.bitrate_actual as f64 / 1e6, s.bitrate_target as f64 / 1e6)).color(TEXT))
+                        .on_hover_text(tr("Sent / target. The target adapts to your viewers' network.", "Enviado / alvo. O alvo se ajusta à rede de quem assiste."));
+                    ui.end_row();
+                    stat(ui, "Keyframes", s.keyframes.to_string().into());
+                });
+
+                // ── Áudio e espectadores ──
+                let ui = &mut cols[1];
+                ui.label(RichText::new(tr("AUDIO", "ÁUDIO")).size(11.5).strong().color(FAINT));
+                egui::Grid::new("estatisticas_audio").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+                    stat(ui, tr("Codec", "Codec"), "Opus · 96 kbps · 48 kHz".into());
+                    stat(ui, tr("Source", "Fonte"), if s.audio.is_empty() { "—".into() } else { s.audio.clone().into() });
+                });
+                ui.add_space(10.0);
+                ui.label(RichText::new(format!("{} ({})", tr("VIEWERS", "ESPECTADORES"), s.viewers.len())).size(11.5).strong().color(FAINT));
+                if s.viewers.is_empty() {
+                    ui.label(RichText::new(tr("Nobody is watching yet.", "Ninguém assistindo ainda.")).color(FAINT));
+                } else {
+                    egui::Grid::new("estatisticas_espectadores").num_columns(5).spacing([14.0, 6.0]).striped(false).show(ui, |ui| {
+                        for header in [tr("Viewer", "Espectador"), tr("Route", "Rota"), tr("Latency", "Latência"), tr("Loss", "Perda"), "Upload"] {
+                            ui.label(RichText::new(header).size(12.0).color(FAINT));
+                        }
+                        ui.end_row();
+                        for v in &s.viewers {
+                            ui.label(RichText::new(short(&v.id)).monospace().size(12.5).color(TEXT)).on_hover_text(&v.id);
+                            let (route, color) = link_label(v.route);
+                            ui.label(RichText::new(route).size(12.5).color(color));
+                            ui.label(latency_text(v.rtt_ms).size(12.5));
+                            let loss_color = if v.loss_pct >= 2.0 { RED } else if v.loss_pct >= 0.5 { AMBER } else { TEXT };
+                            ui.label(RichText::new(format!("{:.1}%", v.loss_pct)).size(12.5).color(loss_color));
+                            ui.label(RichText::new(format!("{:.1} Mbps", v.upload_bps as f64 / 1e6)).size(12.5).color(TEXT));
+                            ui.end_row();
+                        }
+                    });
+                }
+            });
+        });
     }
 
     fn watch_page(&mut self, ui: &mut egui::Ui) {
@@ -1407,7 +1565,7 @@ impl App {
             }
 
             // Controles no centro.
-            let controls_width = 46.0 * 4.0 + 12.0 * 4.0 + 120.0;
+            let controls_width = 46.0 * 5.0 + 12.0 * 5.0 + 120.0;
             let left = (ui.available_width() - controls_width) / 2.0 - 120.0;
             ui.add_space(left.max(8.0));
             ui.spacing_mut().item_spacing.x = 12.0;
@@ -1430,6 +1588,12 @@ impl App {
             if actual.show(ui).clicked() {
                 self.actual_size = !self.actual_size;
             }
+            let stats = Button::round(Icon::Activity)
+                .active(self.stats_open)
+                .tooltip(tr("Stream stats (codec, frame rate, bitrate, latency)", "Estatísticas (codec, fps, bitrate, latência)"));
+            if stats.show(ui).clicked() {
+                self.stats_open = !self.stats_open;
+            }
             let full = Button::round(if self.fullscreen { Icon::Minimize } else { Icon::Maximize }).tooltip(tr("Full screen (Esc to exit)", "Tela cheia (Esc para sair)"));
             if full.show(ui).clicked() {
                 let on = !self.fullscreen;
@@ -1440,6 +1604,27 @@ impl App {
             }
         });
     }
+}
+
+/// Linha "nome  valor" das tabelas de estatísticas.
+fn stat(ui: &mut egui::Ui, key: &str, value: RichText) {
+    ui.label(RichText::new(key).color(MUTED));
+    ui.label(value);
+    ui.end_row();
+}
+
+/// Latência colorida: verde até 80 ms, âmbar até 200 ms, vermelho acima.
+fn latency_text(ms: u32) -> RichText {
+    let color = if ms == 0 {
+        FAINT
+    } else if ms <= 80 {
+        GREEN
+    } else if ms <= 200 {
+        AMBER
+    } else {
+        RED
+    };
+    RichText::new(if ms == 0 { "—".to_string() } else { format!("{ms} ms") }).color(color)
 }
 
 fn link_label(kind: LinkKind) -> (&'static str, Color32) {

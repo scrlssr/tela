@@ -105,6 +105,7 @@ pub enum Icon {
     Minimize,
     Leave,
     Close,
+    Activity,
 }
 
 impl Icon {
@@ -132,6 +133,7 @@ impl Icon {
             Icon::Minimize => svg!("minimize"),
             Icon::Leave => svg!("phone-off"),
             Icon::Close => svg!("x"),
+            Icon::Activity => svg!("activity"),
         }
     }
 
