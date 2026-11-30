@@ -88,9 +88,3 @@ Windows 10/11 is the main target. GPU capture, GPU encoding, app sharing and per
 On other systems the code falls back to CPU capture and encoding (untested):
 - **Linux:** `libasound2-dev` (ALSA) and the eframe dependencies (`libxkbcommon-dev`, `libgl1-mesa-dev`, etc.). `xcap` screen capture is limited on Wayland, so X11 works better.
 - **macOS:** give the app or terminal "Screen Recording" and "Microphone" permission.
-
-## Known limits
-
-- Audio and video have no explicit sync. Both are low-latency, but there may be a small offset.
-- The mouse cursor isn't shown when sharing a full monitor.
-- On Windows 10, app sharing shows a yellow border around the shared window (required by Windows).
