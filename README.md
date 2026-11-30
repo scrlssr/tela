@@ -1,76 +1,96 @@
 # tela
 
-Compartilhamento de tela P2P em Rust: **vários espectadores**, **áudio** e **720p a 30 fps**. Não usa servidor próprio, e todo o tráfego é criptografado e autenticado por chave pública.
+Peer-to-peer screen sharing in Rust: **multiple viewers**, **audio**, and up to **1080p at 60 fps**. No server of its own, and all traffic is end-to-end encrypted and authenticated by public key.
 
-## Como usar
+## How to use
+
+Download `tela.exe` (a single file, nothing to install) or build it:
 
 ```bash
-cargo run --release
+cargo build --release
 ```
 
-**Quem transmite:**
-1. Abre a aba **Transmitir minha tela**.
-2. Cola o ID de cada espectador na lista, um por linha.
-3. Escolhe a fonte de áudio e clica em **Iniciar transmissão**.
-4. Manda o próprio ID (botão **Copiar**) para os espectadores.
+**Sharing:**
+1. Open **Share screen** in the sidebar.
+2. Choose **Full screen** (a monitor) or **App** (a single window).
+3. Paste each viewer's ID under **Invite**.
+4. Pick the quality and audio source, then click **Go live**.
+5. Send your own ID (the **Copy ID** button at the bottom-left) to your viewers.
 
-A lista pode ser editada durante a transmissão. Quem é removido dela é desconectado na hora.
+You can switch screen, app and quality while live. Removing someone from the viewer list disconnects them immediately.
 
-**Quem assiste:**
-1. Abre a aba **Assistir alguém**.
-2. Manda o próprio ID para quem vai transmitir.
-3. Cola o ID dessa pessoa e clica em **Assistir**. Volume e mudo ficam ao lado.
+**Watching:**
+1. Open **Watch** in the sidebar.
+2. Send your ID to the person sharing.
+3. Paste their ID and click **Watch**. Mute, volume, actual size and full screen are in the controls below the video.
 
-## Como funciona
+The interface is in English by default; switch to Portuguese under **Language** in the sidebar.
 
-| Parte | Tecnologia |
+## How it works
+
+| Part | Technology |
 |---|---|
-| Conexão | iroh (QUIC + TLS 1.3, hole punching, ID = chave pública) |
-| Vídeo | `xcap` → H.264 (`openh264`, modo screen content, 2,5 Mbps) → stream QUIC confiável |
-| Áudio | `cpal` → Opus 96 kbps a 48 kHz → datagramas QUIC (não confiáveis, sem atraso) |
-| Interface | `egui` / `eframe` |
+| Connection | iroh (QUIC + TLS 1.3, hole punching, ID = public key) |
+| Screen capture | DXGI Desktop Duplication (monitor) and Windows Graphics Capture (app window), on the GPU; GDI as fallback |
+| Video | H.264 on the GPU (NVENC, Quick Sync or AMF via Media Foundation); multi-core OpenH264 as fallback → reliable QUIC stream |
+| Audio | Per-app WASAPI capture → Opus 96 kbps at 48 kHz → QUIC datagrams (unreliable, no delay) |
+| Interface | `egui` / `eframe`, icons from [Lucide](https://lucide.dev) |
 
-- **Um encoder, vários espectadores:** cada frame é codificado uma vez e distribuído a todos.
-- **Quem entra no meio** recebe a imagem a partir de um keyframe, pedido na hora.
-- **Espectador com internet lenta** não atrasa os outros: os pacotes antigos dele são descartados e ele volta pelo próximo keyframe.
-- A captura e o encoder rodam em threads separadas. Sem ninguém assistindo, nada é capturado.
+- **One encoder, many viewers:** each frame is encoded once and sent to everyone.
+- **Viewers who join late** start from a keyframe requested on the spot.
+- **Adaptive bitrate:** it drops when a viewer's connection is congested and recovers slowly, like WebRTC.
+- **A viewer with slow internet doesn't hold back the others:** their stale frames are dropped and they resume at the next keyframe.
+- Capture and encoding run on separate threads. With nobody watching, nothing is captured.
 
-## Segurança
+## Audio
 
-- Tudo vai criptografado de ponta a ponta (QUIC/TLS 1.3).
-- **O ID é a chave pública.** Só entra quem está na lista e prova ter a chave privada correspondente.
-- Chaves novas a cada execução, então IDs antigos não servem pra nada.
-- Limite de 8 MB por pacote contra alocações maliciosas.
+- **Full screen:** shares the computer's sound **except** the programs in the **Voice chat filter** (Discord, TeamSpeak, Mumble, Zoom, Teams, and others by default). This keeps viewers from hearing their own voice from a voice chat app. Pick which programs to filter from the list of running processes.
+- **App:** shares only that app's sound.
+- Per-app audio needs Windows 10 version 2004 or later, or Windows 11. On older versions, the whole computer's sound is shared and the app shows a warning.
 
-O iroh usa servidores públicos da n0 para descobrir endereços e como relay quando a conexão direta falha. Eles só veem pacotes criptografados. Dá pra hospedar seu próprio `iroh-relay`.
+## Security
 
-## Limite de espectadores
+- Everything is end-to-end encrypted (QUIC/TLS 1.3).
+- **The ID is the public key.** Only people on the list who prove they hold the matching private key can connect.
+- New keys every launch, so old IDs are useless.
+- 8 MB limit per packet against malicious allocations.
 
-É P2P: quem transmite envia uma cópia para cada espectador, cerca de **2,6 Mbps por pessoa** (vídeo + áudio).
+iroh uses n0's public servers to discover addresses and as a relay when a direct connection fails. They only see encrypted packets. You can host your own `iroh-relay`.
 
-| Upload de quem transmite | Espectadores |
+## Viewer limit
+
+It's P2P: the sharer sends a copy to each viewer. Bandwidth per viewer (video + audio):
+
+| Quality | Per viewer |
 |---|---|
-| 10 Mbps | ~3 |
-| 20 Mbps | ~6 |
-| 50 Mbps | ~15 |
+| 720p · 30 fps | ~2.9 Mbps |
+| 720p · 60 fps | ~4.2 Mbps |
+| 1080p · 30 fps | ~6.3 Mbps |
+| 1080p · 60 fps | ~9.4 Mbps |
 
-Para reduzir, diminua `BITRATE_BPS` em `video.rs`.
+| Sharer's upload | Viewers at 720p30 | Viewers at 1080p30 |
+|---|---|---|
+| 10 Mbps | ~3 | ~1 |
+| 20 Mbps | ~6 | ~3 |
+| 50 Mbps | ~17 | ~7 |
 
-## Áudio por sistema
+With many viewers or a slow upload, choose 720p in the app.
 
-- **Windows:** "Som do computador" captura o que está tocando (loopback WASAPI).
-- **Linux:** escolha "Microfone" e, no `pavucontrol`, defina o *monitor* da saída como entrada padrão para capturar o som do sistema.
-- **macOS:** não há captura do som do sistema sem um dispositivo virtual como o [BlackHole](https://github.com/ExistentialAudio/BlackHole). Defina-o como entrada padrão.
+## Build requirements
 
-## Requisitos para compilar
+- Rust (MSVC toolchain on Windows), a C compiler and **CMake** (`openh264` and `opus` build their C libraries). `.cargo/config.toml` already handles CMake 4.
+- The release build links the C runtime statically, so the `.exe` doesn't need the Visual C++ Redistributable.
 
-- Compilador C e **CMake** (o `openh264` e o `opus` compilam as bibliotecas C).
-- **Linux:** `libasound2-dev` (ALSA) e as dependências do eframe (`libxkbcommon-dev`, `libgl1-mesa-dev` etc.).
-- **macOS:** dê permissão de "Gravação de Tela" e de "Microfone" ao app ou ao terminal.
-- **Linux/Wayland:** a captura de tela do `xcap` é limitada. Prefira X11.
+## Platforms
 
-## Limites conhecidos
+Windows 10/11 is the main target. GPU capture, GPU encoding, app sharing and per-app audio are Windows-only.
 
-- Só o monitor principal.
-- Áudio e vídeo não têm sincronização explícita. Os dois têm baixa latência, mas pode haver uma pequena defasagem.
-- O `xcap` captura por cópia de tela. Em máquinas fracas ou telas 4K, pode não chegar a 30 fps reais.
+On other systems the code falls back to CPU capture and encoding (untested):
+- **Linux:** `libasound2-dev` (ALSA) and the eframe dependencies (`libxkbcommon-dev`, `libgl1-mesa-dev`, etc.). `xcap` screen capture is limited on Wayland, so X11 works better.
+- **macOS:** give the app or terminal "Screen Recording" and "Microphone" permission.
+
+## Known limits
+
+- Audio and video have no explicit sync. Both are low-latency, but there may be a small offset.
+- The mouse cursor isn't shown when sharing a full monitor.
+- On Windows 10, app sharing shows a yellow border around the shared window (required by Windows).
