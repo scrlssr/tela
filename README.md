@@ -31,9 +31,9 @@ The interface is in English by default; switch to Portuguese under **Language** 
 | Part | Technology |
 |---|---|
 | Connection | iroh (QUIC + TLS 1.3, hole punching, ID = public key) |
-| Screen capture | DXGI Desktop Duplication (monitor) and Windows Graphics Capture (app window), on the GPU; GDI as fallback |
-| Video | H.264 on the GPU (NVENC, Quick Sync or AMF via Media Foundation); multi-core OpenH264 as fallback → reliable QUIC stream |
-| Audio | Per-app WASAPI capture → Opus 96 kbps at 48 kHz → QUIC datagrams (unreliable, no delay) |
+| Screen capture | **Windows:** DXGI Desktop Duplication (monitor) and Windows Graphics Capture (app window), on the GPU. **Linux X11:** MIT-SHM shared memory. **Linux Wayland:** xdg-desktop-portal + PipeWire |
+| Video | H.264 on the GPU (**Windows:** NVENC, Quick Sync or AMF via Media Foundation; **Linux:** NVENC or VA-API via the system's `ffmpeg`); multi-core OpenH264 as fallback → reliable QUIC stream |
+| Audio | Per-app capture (**Windows:** WASAPI process loopback; **Linux:** PulseAudio/PipeWire per-stream monitor) → Opus 96 kbps at 48 kHz → QUIC datagrams (unreliable, no delay) |
 | Interface | `egui` / `eframe`, icons from [Lucide](https://lucide.dev) |
 
 - **One encoder, many viewers:** each frame is encoded once and sent to everyone.
@@ -46,7 +46,9 @@ The interface is in English by default; switch to Portuguese under **Language** 
 
 - **Full screen:** shares the computer's sound **except** the programs in the **Voice chat filter** (Discord, TeamSpeak, Mumble, Zoom, Teams, and others by default). This keeps viewers from hearing their own voice from a voice chat app. Pick which programs to filter from the list of running processes.
 - **App:** shares only that app's sound.
-- Per-app audio needs Windows 10 version 2004 or later, or Windows 11. On older versions, the whole computer's sound is shared and the app shows a warning.
+- **Windows:** per-app audio needs Windows 10 version 2004 or later, or Windows 11. On older versions, the whole computer's sound is shared and the app shows a warning.
+- **Linux:** works with PulseAudio and with PipeWire (through `pipewire-pulse`, the default on current distros). It doesn't change your audio routing.
+- **Linux on Wayland:** Wayland doesn't tell apps which program owns the window you picked, so in App mode you choose the app whose sound goes with the stream from a list of apps playing audio.
 
 ## Security
 
@@ -78,13 +80,24 @@ With many viewers or a slow upload, choose 720p in the app.
 
 ## Build requirements
 
-- Rust (MSVC toolchain on Windows), a C compiler and **CMake** (`openh264` and `opus` build their C libraries). `.cargo/config.toml` already handles CMake 4.
-- The release build links the C runtime statically, so the `.exe` doesn't need the Visual C++ Redistributable.
+- Rust, a C compiler and **CMake** (`openh264` and `opus` build their C libraries). `.cargo/config.toml` already handles CMake 4.
+- **Windows:** MSVC toolchain. The release build links the C runtime statically, so the `.exe` doesn't need the Visual C++ Redistributable.
+- **Linux:** `clang` and the development packages for PipeWire, PulseAudio, ALSA, XCB and the eframe dependencies. On Debian/Ubuntu:
+
+  ```bash
+  sudo apt install build-essential cmake pkg-config clang libpipewire-0.3-dev libpulse-dev libasound2-dev libxcb1-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev
+  ```
+
+  On Arch: `sudo pacman -S base-devel cmake clang pipewire libpulse alsa-lib libxcb libxkbcommon wayland mesa`.
 
 ## Platforms
 
-Windows 10/11 is the main target. GPU capture, GPU encoding, app sharing and per-app audio are Windows-only.
+Windows 10/11 and Linux (X11 and Wayland) support every feature: GPU capture, GPU encoding, app sharing, per-app audio and the voice chat filter.
 
-On other systems the code falls back to CPU capture and encoding (untested):
-- **Linux:** `libasound2-dev` (ALSA) and the eframe dependencies (`libxkbcommon-dev`, `libgl1-mesa-dev`, etc.). `xcap` screen capture is limited on Wayland, so X11 works better.
-- **macOS:** give the app or terminal "Screen Recording" and "Microphone" permission.
+**Linux at runtime:**
+- **Audio:** PulseAudio or PipeWire with `pipewire-pulse`.
+- **Wayland:** `xdg-desktop-portal` plus the backend for your desktop (`xdg-desktop-portal-gnome`, `-kde`, `-wlr` or `-hyprland`). When you go live, the system asks which screen or window to share.
+- **X11:** works with any window manager, including tiling ones like i3 and dwm.
+- **GPU encoding (optional):** `ffmpeg` with NVENC (NVIDIA) or VA-API (Intel/AMD). Without it, the multi-core CPU encoder is used.
+
+**macOS:** builds with CPU capture and encoding (untested). Give the app or terminal "Screen Recording" and "Microphone" permission.
