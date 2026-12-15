@@ -196,6 +196,8 @@ pub struct VideoControl {
     pub res: Arc<AtomicU32>,
     pub fps: Arc<AtomicU32>,
     pub stats: Arc<VideoStats>,
+    /// Desenhar o cursor na transmissão; pode mudar ao vivo.
+    pub show_cursor: Arc<AtomicBool>,
 }
 
 /// Inicia as threads de captura e de codificação (separadas, para trabalharem em paralelo).
@@ -207,7 +209,7 @@ pub fn start_capture(ctl: VideoControl, tx: broadcast::Sender<Arc<VideoPacket>>,
 
     let capture_tx = tx.clone();
     let capture_err = on_error.clone();
-    let capture_ctl = (ctl.screen, ctl.window, ctl.pick, ctl.running, ctl.keyframe.clone(), ctl.res, ctl.fps.clone(), ctl.stats.clone());
+    let capture_ctl = (ctl.screen, ctl.window, ctl.pick, ctl.running, ctl.keyframe.clone(), ctl.res, ctl.fps.clone(), ctl.stats.clone(), ctl.show_cursor);
     std::thread::spawn(move || capture_loop(capture_ctl, capture_tx, frame_tx, init_tx, capture_err));
     let encode_ctl = (ctl.keyframe, ctl.bitrate, ctl.base_bitrate, ctl.fps, ctl.stats);
     std::thread::spawn(move || encode_loop(frame_rx, encode_ctl, tx, on_error));
@@ -226,10 +228,11 @@ type CaptureCtl = (
     Arc<AtomicU32>,
     Arc<AtomicU32>,
     Arc<VideoStats>,
+    Arc<AtomicBool>,
 );
 
 fn capture_loop(
-    (screen, window, pick, running, keyframe, res, fps, stats): CaptureCtl,
+    (screen, window, pick, running, keyframe, res, fps, stats, show_cursor): CaptureCtl,
     video_tx: broadcast::Sender<Arc<VideoPacket>>,
     frame_tx: mpsc::SyncSender<Frame>,
     init: mpsc::Sender<Result<()>>,
@@ -282,7 +285,8 @@ fn capture_loop(
             *stats.capture.lock().unwrap() = method.to_string();
         }
         let captured_at = Instant::now();
-        let fresh = match source.capture(frame_time, need_key && last.is_none(), max_size) {
+        let cursor = show_cursor.load(Ordering::Relaxed);
+        let fresh = match source.capture(frame_time, need_key && last.is_none(), max_size, cursor) {
             Ok(fresh) => fresh,
             Err(_) if source.is_app() => {
                 // Nunca cai para a tela inteira sozinho: mostraria o que a pessoa não escolheu.
@@ -290,6 +294,9 @@ fn capture_loop(
             }
             Err(e) => return on_error(format!("{}{e:#}", tr("failed to capture the screen: ", "falha ao capturar a tela: "))),
         };
+        if source.take_recovered() {
+            keyframe.store(true, Ordering::Relaxed);
+        }
         let frame = match fresh {
             Some(frame) => {
                 stats.captured.fetch_add(1, Ordering::Relaxed);
@@ -387,10 +394,20 @@ impl Source {
         }
     }
 
-    fn capture(&mut self, wait: Duration, force: bool, max: (u32, u32)) -> Result<Option<Frame>> {
+    /// A captura voltou depois de uma interrupção (ex.: prompt do UAC)? Lê e zera.
+    fn take_recovered(&mut self) -> bool {
         match self {
-            Self::Screen(s) => s.capture(wait, force, max),
-            Self::Window(w) => w.capture(wait, force, max),
+            #[cfg(windows)]
+            Self::Screen(s) => std::mem::take(&mut s.recovered),
+            _ => false,
+        }
+    }
+
+    fn capture(&mut self, wait: Duration, force: bool, max: (u32, u32), cursor: bool) -> Result<Option<Frame>> {
+        let _ = cursor; // Linux/X11 e Wayland: ainda sem desenho do cursor
+        match self {
+            Self::Screen(s) => s.capture(wait, force, max, cursor),
+            Self::Window(w) => w.capture(wait, force, max, cursor),
             #[cfg(target_os = "linux")]
             Self::Portal { stream, seen, .. } => {
                 stream.set_max(max);
@@ -454,8 +471,9 @@ impl WindowSource {
         }
     }
 
-    fn capture(&mut self, wait: Duration, force: bool, max: (u32, u32)) -> Result<Option<Frame>> {
+    fn capture(&mut self, wait: Duration, force: bool, max: (u32, u32), cursor: bool) -> Result<Option<Frame>> {
         let (max_w, max_h) = max;
+        let _ = cursor;
         #[cfg(windows)]
         {
             if !crate::wgc::window_exists(self.id) {
@@ -463,7 +481,7 @@ impl WindowSource {
             }
             if let Some(gpu) = &mut self.gpu {
                 let mut fresh = None;
-                let got = gpu.next_frame(wait.as_millis() as u32, |m| {
+                let got = gpu.next_frame(wait.as_millis() as u32, cursor, |m| {
                     fresh = Some(Arc::new(to_yuv(m.bgra, m.width, m.height, m.pitch, true, max_w, max_h)));
                 });
                 match got {
@@ -498,6 +516,9 @@ struct ScreenSource {
     gpu: Option<crate::dxgi::Duplicator>,
     #[cfg(windows)]
     retry_gpu: Instant,
+    /// A captura pela GPU voltou depois de cair (o próximo frame deve ser keyframe).
+    #[cfg(windows)]
+    recovered: bool,
     #[cfg(target_os = "linux")]
     shm: Option<crate::x11_capture::ShmCapture>,
 }
@@ -508,7 +529,7 @@ impl ScreenSource {
         #[cfg(windows)]
         {
             let gpu = Self::open_gpu(&monitor);
-            Ok(Self { monitor, gpu, retry_gpu: Instant::now() + Duration::from_secs(3) })
+            Ok(Self { monitor, gpu, retry_gpu: Instant::now() + Duration::from_secs(3), recovered: false })
         }
         #[cfg(target_os = "linux")]
         {
@@ -529,19 +550,23 @@ impl ScreenSource {
 
     /// Imagem nova, já reduzida para caber em `max` e em YUV, ou None se a tela não mudou.
     /// `force`: precisa de uma imagem agora, mesmo que nada tenha mudado.
-    fn capture(&mut self, wait: Duration, force: bool, max: (u32, u32)) -> Result<Option<Frame>> {
+    fn capture(&mut self, wait: Duration, force: bool, max: (u32, u32), cursor: bool) -> Result<Option<Frame>> {
         let (max_w, max_h) = max;
-        let _ = (wait, force);
+        let _ = (wait, force, cursor);
         #[cfg(windows)]
         {
             if self.gpu.is_none() && Instant::now() >= self.retry_gpu {
                 // A GPU falha por um tempo, por exemplo, na tela do UAC: tenta voltar para ela.
                 self.gpu = Self::open_gpu(&self.monitor);
-                self.retry_gpu = Instant::now() + Duration::from_secs(3);
+                self.retry_gpu = Instant::now() + Duration::from_secs(1);
+                if self.gpu.is_some() {
+                    // Voltou (ex.: o UAC fechou): recomeça os espectadores por um keyframe limpo.
+                    self.recovered = true;
+                }
             }
             if let Some(gpu) = &mut self.gpu {
                 let mut fresh = None;
-                let result = gpu.next_frame(wait.as_millis() as u32, |m| {
+                let result = gpu.next_frame(wait.as_millis() as u32, cursor, |m| {
                     fresh = Some(Arc::new(to_yuv(m.bgra, m.width, m.height, m.pitch, true, max_w, max_h)));
                 });
                 match result {
@@ -561,13 +586,30 @@ impl ScreenSource {
                 Err(_) => self.shm = None, // volta para o GetImage comum
             }
         }
-        let image = self.monitor.capture_image()?;
+        let image = match self.monitor.capture_image() {
+            Ok(image) => image,
+            // Windows: a tela segura (prompt do UAC, Ctrl+Alt+Del, tela de bloqueio) bloqueia
+            // tanto o DXGI quanto a GDI. É temporário: fica sem imagem nova (os espectadores
+            // continuam com a última) e a GPU é tentada de novo a cada segundo. Antes isso
+            // virava um erro fatal que matava a captura, e a transmissão congelava de vez.
+            #[cfg(windows)]
+            Err(_) => {
+                self.retry_gpu = self.retry_gpu.min(Instant::now() + Duration::from_secs(1));
+                std::thread::sleep(wait.min(Duration::from_millis(100)));
+                return Ok(None);
+            }
+            #[cfg(not(windows))]
+            Err(e) => return Err(e.into()),
+        };
         let (w, h) = (image.width(), image.height());
         Ok(Some(Arc::new(to_yuv(image.as_raw(), w, h, w as usize * 4, false, max_w, max_h))))
     }
 }
 
-type EncodeCtl = (Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>, Arc<AtomicU32>, Arc<VideoStats>);
+/// Falhas do encoder na GPU durante uma sessão antes de ficar na CPU de vez.
+const MAX_GPU_FAILURES: u32 = 3;
+
+type EncodeCtl =(Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>, Arc<AtomicU32>, Arc<VideoStats>);
 
 fn encode_loop(
     frames: mpsc::Receiver<Frame>,
@@ -579,6 +621,7 @@ fn encode_loop(
     let mut size = (0, 0);
     let mut fps = 0;
     let mut allow_gpu = true;
+    let mut gpu_failures = 0;
     let mut current_bitrate = 0;
     let mut force_key = true;
     let mut last_key = Instant::now();
@@ -593,8 +636,13 @@ fn encode_loop(
             bitrate.store(bps, Ordering::Relaxed);
             drop(encoder.take()); // libera o encoder antigo (e a GPU) antes de criar o novo
             match VideoEncoder::new(frame.w, frame.h, wanted_fps, bps, allow_gpu) {
-                Ok(e) => {
-                    *stats.encoder.lock().unwrap() = e.name();
+                Ok((e, gpu_error)) => {
+                    let mut name = e.name();
+                    if let Some(why) = gpu_error {
+                        eprintln!("encoder na GPU indisponível: {why}");
+                        name = format!("{name} · {}{why}", tr("GPU unavailable: ", "GPU indisponível: "));
+                    }
+                    *stats.encoder.lock().unwrap() = name;
                     stats.gpu_encoder.store(e.is_gpu(), Ordering::Relaxed);
                     stats.width.store(frame.w, Ordering::Relaxed);
                     stats.height.store(frame.h, Ordering::Relaxed);
@@ -642,10 +690,15 @@ fn encode_loop(
                     force_key = true; // o keyframe pedido ainda não saiu
                 }
             }
-            Err(_) if enc.is_gpu() => {
-                // A GPU falhou no meio do caminho: segue na CPU.
-                allow_gpu = false;
+            Err(e) if enc.is_gpu() => {
+                // A GPU falhou no meio do caminho: recria o encoder. Um erro isolado (ex.: troca
+                // de driver/placa no notebook) não deve prender a sessão inteira na CPU; só
+                // depois de falhar algumas vezes é que desiste da GPU de vez.
+                eprintln!("encoder na GPU falhou: {e:#}");
+                gpu_failures += 1;
+                allow_gpu = gpu_failures < MAX_GPU_FAILURES;
                 encoder = None;
+                force_key = true;
             }
             Err(e) => return on_error(format!("{}{e:#}", tr("failed to encode video: ", "falha ao codificar o vídeo: "))),
         }
