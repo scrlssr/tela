@@ -90,7 +90,6 @@ pub fn apply_theme(ctx: &egui::Context) {
 pub enum Icon {
     Monitor,
     Eye,
-    Copy,
     Check,
     Paste,
     Refresh,
@@ -106,6 +105,10 @@ pub enum Icon {
     Leave,
     Close,
     Activity,
+    Pencil,
+    LeaveRoom,
+    Users,
+    Grid,
 }
 
 impl Icon {
@@ -118,7 +121,6 @@ impl Icon {
         match self {
             Icon::Monitor => svg!("monitor"),
             Icon::Eye => svg!("eye"),
-            Icon::Copy => svg!("copy"),
             Icon::Check => svg!("check"),
             Icon::Paste => svg!("clipboard-paste"),
             Icon::Refresh => svg!("refresh-cw"),
@@ -134,6 +136,10 @@ impl Icon {
             Icon::Leave => svg!("phone-off"),
             Icon::Close => svg!("x"),
             Icon::Activity => svg!("activity"),
+            Icon::Pencil => svg!("pencil"),
+            Icon::LeaveRoom => svg!("log-out"),
+            Icon::Users => svg!("users"),
+            Icon::Grid => svg!("layout-grid"),
         }
     }
 
@@ -261,10 +267,6 @@ impl<'a> Button<'a> {
         self.min_width = width;
         self
     }
-    pub fn full_width(mut self) -> Self {
-        self.full_width = true;
-        self
-    }
     pub fn tooltip(mut self, text: &'a str) -> Self {
         self.tooltip = Some(text);
         self
@@ -366,14 +368,14 @@ fn avatar_color(id: &str) -> Color32 {
     AVATARS[n as usize % AVATARS.len()]
 }
 
-/// Avatar redondo com as duas primeiras letras do ID e, opcionalmente, o
-/// indicador de status no canto (verde = online, cinza = offline).
-pub fn avatar(ui: &mut egui::Ui, id: &str, size: f32, status: Option<Color32>, ring: Color32) -> egui::Response {
+/// Avatar redondo de um membro: a cor vem do ID (estável), as iniciais do nome e,
+/// opcionalmente, o indicador de status no canto (verde = online).
+pub fn avatar_named(ui: &mut egui::Ui, id: &str, name: &str, size: f32, status: Option<Color32>, ring: Color32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let p = ui.painter();
     let c = rect.center();
     p.circle_filled(c, size / 2.0, avatar_color(id));
-    let initials: String = id.chars().take(2).collect::<String>().to_uppercase();
+    let initials = initials(name);
     p.text(c, Align2::CENTER_CENTER, initials, FontId::proportional(size * 0.38), Color32::WHITE);
     if let Some(color) = status {
         let dot = c + Vec2::splat(size * 0.34);
@@ -381,6 +383,18 @@ pub fn avatar(ui: &mut egui::Ui, id: &str, size: f32, status: Option<Color32>, r
         p.circle_filled(dot, size * 0.11, color);
     }
     response
+}
+
+/// Iniciais para o avatar: primeira letra das duas primeiras palavras ("Ana Souza" → "AS"),
+/// ou as duas primeiras letras se for uma palavra só.
+fn initials(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let text: String = match words.as_slice() {
+        [] => "?".into(),
+        [one] => one.chars().take(2).collect(),
+        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
+    };
+    text.to_uppercase()
 }
 
 /// Selo pequeno e arredondado. `dot`: bolinha antes do texto (ex.: "AO VIVO").
