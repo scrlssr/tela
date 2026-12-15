@@ -10,7 +10,8 @@ use std::ptr::null_mut;
 
 use anyhow::{anyhow, Context, Result};
 use windows::core::{Interface, PWSTR};
-use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_TRUE};
+use windows::Win32::Foundation::{LUID, VARIANT_BOOL, VARIANT_TRUE};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
@@ -20,7 +21,11 @@ use crate::encoder::{nal_units, Encoded, Yuv};
 use crate::i18n::tr;
 
 pub struct MfEncoder {
-    transform: IMFTransform,
+    /// Quem criou o transform. Um MFT de hardware (NVENC/QSV/AMF) só libera a sessão
+    /// da GPU com ShutdownObject; sem isso, cada recriação do encoder (troca de qualidade,
+    /// de tela ou de tamanho da janela) deixava uma sessão para trás.
+    activate: ManuallyDrop<IMFActivate>,
+    transform: ManuallyDrop<IMFTransform>,
     events: Option<IMFMediaEventGenerator>, // None: encoder síncrono
     codec: Option<ICodecAPI>,
     name: String,
@@ -66,6 +71,71 @@ fn variant_bool(v: bool) -> VARIANT {
     }
 }
 
+/// Placas de vídeo de verdade (sem o renderizador por software), a com mais memória
+/// dedicada primeiro: num notebook híbrido, a RTX/Radeon vem antes da integrada.
+unsafe fn adapters() -> Vec<(LUID, String)> {
+    let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return Vec::new() };
+    let mut list = Vec::new();
+    let mut i = 0;
+    while let Ok(adapter) = factory.EnumAdapters1(i) {
+        i += 1;
+        let Ok(desc) = adapter.GetDesc1() else { continue };
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]);
+        list.push((desc.DedicatedVideoMemory, desc.AdapterLuid, name));
+    }
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.into_iter().map(|(_, luid, name)| (luid, name)).collect()
+}
+
+/// Lista os encoders H.264 de hardware de TODAS as placas de vídeo, a dedicada primeiro.
+///
+/// O MFTEnumEx sozinho só lista os encoders do adaptador padrão (o que liga a tela
+/// principal). Num notebook híbrido (Optimus) a tela interna fica na GPU integrada, então
+/// o NVENC da placa dedicada nem aparecia e o app ia para a integrada ou para a CPU.
+/// Com o MFTEnum2 e o LUID de cada placa, o encoder já vem preso àquela placa.
+unsafe fn hardware_encoders() -> Vec<(IMFActivate, String)> {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+    let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
+    let take = |list: *mut Option<IMFActivate>, count: u32| -> Vec<IMFActivate> {
+        if list.is_null() {
+            return Vec::new();
+        }
+        let v = std::slice::from_raw_parts_mut(list, count as usize).iter_mut().filter_map(Option::take).collect();
+        CoTaskMemFree(Some(list as *const _));
+        v
+    };
+
+    let mut found = Vec::new();
+    for (luid, name) in adapters() {
+        let mut attrs = None;
+        if MFCreateAttributes(&mut attrs, 1).is_err() {
+            continue;
+        }
+        let Some(attrs) = attrs else { continue };
+        let bytes = std::slice::from_raw_parts((&luid as *const LUID).cast::<u8>(), std::mem::size_of::<LUID>());
+        if attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, bytes).is_err() {
+            continue;
+        }
+        let (mut list, mut count) = (null_mut(), 0u32);
+        if MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input), Some(&output), &attrs, &mut list, &mut count).is_ok() {
+            found.extend(take(list, count).into_iter().map(|a| (a, name.clone())));
+        }
+    }
+    // Reserva: se a busca por placa não achou nada, o jeito antigo (adaptador padrão).
+    if found.is_empty() {
+        let (mut list, mut count) = (null_mut(), 0u32);
+        if MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input), Some(&output), &mut list, &mut count).is_ok() {
+            found.extend(take(list, count).into_iter().map(|a| (a, tr("default adapter", "adaptador padrão").to_string())));
+        }
+    }
+    found
+}
+
 impl MfEncoder {
     /// Procura um encoder H.264 de hardware e o configura para tempo real.
     pub fn new(w: u32, h: u32, fps: u32, bitrate: u32) -> Result<Self> {
@@ -79,34 +149,24 @@ impl MfEncoder {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
 
-            let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-            let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
-            let mut list: *mut Option<IMFActivate> = null_mut();
-            let mut count = 0u32;
-            MFTEnumEx(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
-                Some(&input),
-                Some(&output),
-                &mut list,
-                &mut count,
-            )?;
-            let activates: Vec<IMFActivate> = if list.is_null() {
-                Vec::new()
-            } else {
-                let v = std::slice::from_raw_parts_mut(list, count as usize).iter_mut().filter_map(Option::take).collect();
-                CoTaskMemFree(Some(list as *const _));
-                v
-            };
-
-            let mut last = anyhow!("nenhum encoder de vídeo na GPU");
-            for activate in &activates {
-                match Self::open(activate, w, h, fps, bitrate) {
+            let activates = hardware_encoders();
+            let mut errors = Vec::new();
+            for (activate, adapter) in activates {
+                match Self::open(&activate, w, h, fps, bitrate) {
                     Ok(encoder) => return Ok(encoder),
-                    Err(e) => last = e,
+                    Err(e) => {
+                        // Libera o que o ActivateObject criou antes de tentar o próximo.
+                        let _ = activate.ShutdownObject();
+                        errors.push(format!("{adapter}: {e:#}"));
+                    }
                 }
             }
-            Err(last)
+            // Cada MFStartup precisa de um MFShutdown (o Drop faz isso quando dá certo).
+            let _ = MFShutdown();
+            if errors.is_empty() {
+                return Err(anyhow!("{}", tr("no hardware H.264 encoder found", "nenhum encoder H.264 de hardware encontrado")));
+            }
+            Err(anyhow!("{}", errors.join("; ")))
         }
     }
 
@@ -174,7 +234,8 @@ impl MfEncoder {
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
 
         Ok(Self {
-            transform,
+            activate: ManuallyDrop::new(activate.clone()),
+            transform: ManuallyDrop::new(transform),
             events,
             codec,
             name,
@@ -363,6 +424,13 @@ impl Drop for MfEncoder {
             if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
                 let _ = shutdown.Shutdown();
             }
+            // Solta todas as referências ao MFT antes de desligá-lo e de encerrar o Media Foundation.
+            self.events = None;
+            self.codec = None;
+            ManuallyDrop::drop(&mut self.transform);
+            let _ = self.activate.ShutdownObject();
+            ManuallyDrop::drop(&mut self.activate);
+            let _ = MFShutdown();
         }
     }
 }
