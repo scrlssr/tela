@@ -139,21 +139,26 @@ pub enum VideoEncoder {
 
 impl VideoEncoder {
     /// Tenta a GPU; se não houver encoder de hardware (ou ele falhar), usa a CPU.
-    pub fn new(w: u32, h: u32, fps: u32, bitrate: u32, allow_gpu: bool) -> Result<Self> {
+    /// Junto vem o motivo de a GPU ter ficado de fora (para o painel de estatísticas):
+    /// antes ele era descartado, e não dava para saber por que caiu na CPU.
+    pub fn new(w: u32, h: u32, fps: u32, bitrate: u32, allow_gpu: bool) -> Result<(Self, Option<String>)> {
+        let mut gpu_error = None;
         #[cfg(windows)]
         if allow_gpu {
-            if let Ok(gpu) = crate::mf::MfEncoder::new(w, h, fps, bitrate) {
-                return Ok(Self::Gpu(gpu));
+            match crate::mf::MfEncoder::new(w, h, fps, bitrate) {
+                Ok(gpu) => return Ok((Self::Gpu(gpu), None)),
+                Err(e) => gpu_error = Some(format!("{e:#}")),
             }
         }
         #[cfg(target_os = "linux")]
         if allow_gpu {
-            if let Ok(gpu) = crate::ffmpeg_encoder::FfmpegEncoder::new(w, h, fps, bitrate) {
-                return Ok(Self::Ffmpeg(gpu));
+            match crate::ffmpeg_encoder::FfmpegEncoder::new(w, h, fps, bitrate) {
+                Ok(gpu) => return Ok((Self::Ffmpeg(gpu), None)),
+                Err(e) => gpu_error = Some(format!("{e:#}")),
             }
         }
         let _ = allow_gpu;
-        Ok(Self::Cpu(SoftEncoder::new(w, h, fps, bitrate)?))
+        Ok((Self::Cpu(SoftEncoder::new(w, h, fps, bitrate)?), gpu_error))
     }
 
     pub fn is_gpu(&self) -> bool {
