@@ -1,6 +1,6 @@
 # tela
 
-Peer-to-peer screen sharing in Rust: **multiple viewers**, **audio**, and up to **1080p at 60 fps**. No server of its own, and all traffic is end-to-end encrypted and authenticated by public key.
+Peer-to-peer screen sharing in Rust, organized in **rooms** like a Discord call: everyone in the room can go live, and you can **watch several screens at once**. With **audio** and up to **1080p at 60 fps**. No server of its own, and all traffic is end-to-end encrypted and authenticated by public key.
 
 ## How to use
 
@@ -10,19 +10,24 @@ Download `tela.exe` (a single file, nothing to install) or build it:
 cargo build --release
 ```
 
+**Rooms:**
+1. Pick your name with the pencil button at the bottom-left (it's saved for next time).
+2. **Create a room**, then copy its invite code with the **+** button next to the room name in the sidebar.
+3. Your friends paste the code under **Join a room**. That's the only thing anyone has to send: after joining, everyone sees each other.
+
+Anyone in the room can copy the invite, even if whoever created the room has left.
+
 **Sharing:**
 1. Open **Share screen** in the sidebar.
-2. Choose **Full screen** (a monitor) or **App** (a single window).
-3. Paste each viewer's ID under **Invite**.
-4. Pick the quality and audio source, then click **Go live**.
-5. Send your own ID (the **Copy ID** button at the bottom-left) to your viewers.
+2. Choose **Full screen** (a monitor) or **App** (a single window), and the quality and audio source.
+3. Click **Go live**. You get a red **LIVE** badge in the room, and everyone in the room can watch.
 
-You can switch screen, app and quality while live. Removing someone from the viewer list disconnects them immediately.
+You can switch screen, app and quality while live, and keep watching other people's streams at the same time.
 
 **Watching:**
-1. Open **Watch** in the sidebar.
-2. Send your ID to the person sharing.
-3. Paste their ID and click **Watch**. Mute, volume, actual size and full screen are in the controls below the video.
+1. Click someone with the **LIVE** badge in the sidebar. Click them again to stop watching.
+2. Open as many streams as you like: they're laid out in a grid under **Streams**.
+3. Double-click a stream to focus it (the others go to a strip at the bottom), and double-click again for full screen. Hover a stream for its volume slider and its mute, focus and close buttons. Each stream has its own volume, so you can turn one person down without touching the others. The focused one also has actual size and stats.
 
 The interface is in English by default; switch to Portuguese under **Language** in the sidebar.
 
@@ -31,6 +36,7 @@ The interface is in English by default; switch to Portuguese under **Language** 
 | Part | Technology |
 |---|---|
 | Connection | iroh (QUIC + TLS 1.3, hole punching, ID = public key) |
+| Rooms | iroh-gossip: signed presence messages between members, no server |
 | Screen capture | **Windows:** DXGI Desktop Duplication (monitor) and Windows Graphics Capture (app window), on the GPU. **Linux X11:** MIT-SHM shared memory. **Linux Wayland:** xdg-desktop-portal + PipeWire |
 | Video | H.264 on the GPU (**Windows:** NVENC, Quick Sync or AMF via Media Foundation; **Linux:** NVENC or VA-API via the system's `ffmpeg`); multi-core OpenH264 as fallback → reliable QUIC stream |
 | Audio | Per-app capture (**Windows:** WASAPI process loopback; **Linux:** PulseAudio/PipeWire per-stream monitor) → Opus 96 kbps at 48 kHz → QUIC datagrams (unreliable, no delay) |
@@ -53,8 +59,10 @@ The interface is in English by default; switch to Portuguese under **Language** 
 ## Security
 
 - Everything is end-to-end encrypted (QUIC/TLS 1.3).
-- **The ID is the public key.** Only people on the list who prove they hold the matching private key can connect.
-- New keys every launch, so old IDs are useless.
+- **The invite code is the key to the room.** It contains the room's secret 32-byte topic; only people who have it can join, and only room members can watch its streams. Share it like a password.
+- **Every member is identified by a public key**, proven in the TLS handshake. Room messages (name, live or not) are signed, so nobody can pose as another member.
+- Leaving the room cuts you off from its streams immediately.
+- New keys every launch.
 - 8 MB limit per packet against malicious allocations.
 
 iroh uses n0's public servers to discover addresses and as a relay when a direct connection fails. They only see encrypted packets. You can host your own `iroh-relay`.
