@@ -29,7 +29,8 @@ pub struct WindowCapture {
     context: ID3D11DeviceContext,
     d3d: IDirect3DDevice,
     pool: Direct3D11CaptureFramePool,
-    _session: GraphicsCaptureSession,
+    session: GraphicsCaptureSession,
+    cursor: bool,
     size: SizeInt32,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
 }
@@ -73,17 +74,22 @@ impl WindowCapture {
             let size = item.Size()?;
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, FORMAT, 2, size)?;
             let session = pool.CreateCaptureSession(&item)?;
-            let _ = session.SetIsCursorCaptureEnabled(true);
+            let _ = session.SetIsCursorCaptureEnabled(true); // ajustado a cada frame em next_frame
             // Sem a borda amarela (Windows 11; no 10 a borda é obrigatória e isto falha).
             let _ = session.SetIsBorderRequired(false);
             session.StartCapture()?;
-            Ok(Self { hwnd, device, context, d3d, pool, _session: session, size, staging: None })
+            Ok(Self { hwnd, device, context, d3d, pool, session, cursor: true, size, staging: None })
         }
     }
 
     /// Espera até `wait_ms` por uma imagem nova. `Ok(false)`: nada novo (janela parada
     /// ou minimizada). Erro: a janela foi fechada.
-    pub fn next_frame(&mut self, wait_ms: u32, on_frame: impl FnOnce(Mapped)) -> Result<bool> {
+    /// `cursor`: o Windows desenha o cursor na imagem (pode mudar durante a transmissão).
+    pub fn next_frame(&mut self, wait_ms: u32, cursor: bool, on_frame: impl FnOnce(Mapped)) -> Result<bool> {
+        if cursor != self.cursor {
+            let _ = self.session.SetIsCursorCaptureEnabled(cursor);
+            self.cursor = cursor;
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms as u64);
         loop {
             if !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
@@ -138,5 +144,14 @@ impl WindowCapture {
         on_frame(Mapped { bgra, width, height, pitch });
         self.context.Unmap(&dst, 0);
         Ok(true)
+    }
+}
+
+impl Drop for WindowCapture {
+    fn drop(&mut self) {
+        // Sem Close, o Windows pode manter a captura (e os buffers dela) viva depois
+        // de trocar de app, já que o sistema guarda as próprias referências à sessão.
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
     }
 }
