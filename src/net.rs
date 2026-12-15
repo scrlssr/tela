@@ -12,8 +12,10 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use iroh::{
     endpoint::{Connection, ConnectionType},
+    protocol::{ProtocolHandler, Router},
     Endpoint, NodeId,
 };
+use iroh_gossip::net::Gossip;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::audio::{self, AudioSource};
@@ -25,14 +27,50 @@ use crate::{Event, LinkKind, Notifier};
 pub const ALPN: &[u8] = b"tela/screenshare/2";
 /// Limite de tamanho por pacote de vídeo: impede que um peer force alocações gigantes.
 const MAX_PACKET: usize = 8 * 1024 * 1024;
+/// Quanto esperar a conexão com quem transmite antes de desistir com um erro.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-pub async fn make_endpoint() -> Result<Endpoint> {
-    let endpoint = Endpoint::builder()
-        .discovery_n0()
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
-        .await?;
-    Ok(endpoint)
+/// Rede do app: o endpoint (a identidade), o gossip das salas e as conexões de quem
+/// quer assistir. Um roteador entrega cada conexão ao protocolo certo pelo ALPN.
+#[derive(Clone)]
+pub struct Network {
+    pub endpoint: Endpoint,
+    pub gossip: Gossip,
+    pub incoming: Incoming,
+    _router: Arc<Router>,
+}
+
+pub async fn start_network() -> Result<Network> {
+    let endpoint = Endpoint::builder().discovery_n0().bind().await?;
+    let gossip = Gossip::builder().spawn(endpoint.clone()).await?;
+    let incoming = Incoming::default();
+    let router = Router::builder(endpoint.clone())
+        .accept(iroh_gossip::ALPN, gossip.clone())
+        .accept(ALPN, incoming.clone())
+        .spawn();
+    Ok(Network { endpoint, gossip, incoming, _router: Arc::new(router) })
+}
+
+/// Conexões de quem quer assistir. Só são aceitas enquanto há uma transmissão
+/// (que registra aqui para onde mandá-las); fora disso são recusadas na hora.
+#[derive(Clone, Default, Debug)]
+pub struct Incoming {
+    tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<Connection>>>>,
+}
+
+impl ProtocolHandler for Incoming {
+    fn accept(&self, conn: Connection) -> n0_future::boxed::BoxFuture<Result<()>> {
+        let tx = self.tx.lock().unwrap().clone();
+        Box::pin(async move {
+            match tx {
+                Some(tx) => {
+                    let _ = tx.send(conn).await;
+                }
+                None => conn.close(4u32.into(), b"nao esta transmitindo"),
+            }
+            Ok(())
+        })
+    }
 }
 
 // ───────────────────────────── estatísticas ─────────────────────────────
@@ -119,6 +157,8 @@ pub struct ShareState {
     /// Qualidade: índice em video::RESOLUTIONS e fps. Também trocáveis ao vivo.
     pub res: Arc<AtomicU32>,
     pub fps: Arc<AtomicU32>,
+    /// Mostrar o cursor na transmissão. Também trocável ao vivo.
+    pub show_cursor: Arc<AtomicBool>,
 }
 
 impl ShareState {
@@ -151,29 +191,39 @@ impl ShareState {
 }
 
 /// Quando a tarefa de transmissão termina (ou é abortada pelo botão Parar),
-/// isto para a captura e derruba todos os espectadores.
+/// isto para a captura, deixa de aceitar espectadores e derruba os conectados.
 struct StopOnDrop {
     running: Arc<AtomicBool>,
     state: Arc<ShareState>,
+    incoming: Incoming,
 }
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
+        *self.incoming.tx.lock().unwrap() = None;
         self.state.disconnect_all();
     }
 }
 
+/// Quem acabou de entrar na sala pode pedir para assistir antes de a presença dele
+/// chegar aqui: espera um pouco por ela antes de recusar.
+const MEMBERSHIP_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
 pub async fn share(
-    endpoint: Endpoint,
+    net: Network,
     state: Arc<ShareState>,
     source: AudioSource,
     n: Notifier,
 ) -> Result<()> {
+    let endpoint = net.endpoint.clone();
     let running = Arc::new(AtomicBool::new(true));
+    let (conn_tx, mut conn_rx) = tokio::sync::mpsc::channel::<Connection>(16);
+    *net.incoming.tx.lock().unwrap() = Some(conn_tx);
     let _guard = StopOnDrop {
         running: running.clone(),
         state: state.clone(),
+        incoming: net.incoming.clone(),
     };
     let keyframe = Arc::new(AtomicBool::new(true));
     let bitrate = Arc::new(AtomicU32::new(START_BITRATE));
@@ -185,10 +235,13 @@ pub async fn share(
     let (video_tx, _) = broadcast::channel::<Arc<VideoPacket>>(32);
     let (audio_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(64);
 
-    let on_error: video::ErrorCallback = {
-        let n = n.clone();
-        Arc::new(move |e| n.emit(Event::Ended(Some(e))))
-    };
+    // Erro fatal na captura/encoder: encerra esta tarefa (o que derruba os espectadores)
+    // por conta própria. Antes isso dependia da interface processar o evento, e com a
+    // janela minimizada os espectadores ficavam presos numa imagem congelada.
+    let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let on_error: video::ErrorCallback = Arc::new(move |e| {
+        let _ = fatal_tx.send(e);
+    });
     {
         let ctl = video::VideoControl {
             screen: state.screen.clone(),
@@ -201,6 +254,7 @@ pub async fn share(
             res: state.res.clone(),
             fps: state.fps.clone(),
             stats: stats.clone(),
+            show_cursor: state.show_cursor.clone(),
         };
         let video_tx = video_tx.clone();
         tokio::task::spawn_blocking(move || video::start_capture(ctl, video_tx, on_error)).await??;
@@ -249,42 +303,41 @@ pub async fn share(
     };
     n.status(format!("{}{audio_note}", tr("Live. Waiting for viewers...", "Transmitindo. Aguardando espectadores...")));
 
-    let mut session_counter = 0u64;
+    let session_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
     loop {
-        let Some(incoming) = endpoint.accept().await else {
+        let conn = tokio::select! {
+            conn = conn_rx.recv() => conn,
+            Some(e) = fatal_rx.recv() => bail!("{e}"),
+        };
+        let Some(conn) = conn else {
             bail!("{}", tr("network closed", "rede encerrada"));
         };
-        let Ok(connecting) = incoming.accept() else {
-            continue;
-        };
-        let Ok(conn) = connecting.await else { continue };
         let Ok(remote) = conn.remote_node_id() else {
             continue;
         };
 
-        // A identidade foi provada no handshake TLS: só entra quem está na lista.
-        if !state.is_allowed(&remote) {
-            conn.close(1u32.into(), b"nao autorizado");
-            n.status(tr("A connection from an unauthorized ID was refused.", "Uma conexão de um ID não autorizado foi recusada."));
-            continue;
-        }
-
-        session_counter += 1;
-        let session = session_counter;
-        if let Some((_, old)) = state
-            .viewers
-            .lock()
-            .unwrap()
-            .insert(remote, (session, conn.clone()))
-        {
-            old.close(3u32.into(), b"substituido por nova conexao");
-        }
-        n.emit(Event::Viewers(state.viewer_ids()));
-
         let (state, n) = (state.clone(), n.clone());
-        let (video_rx, audio_rx) = (video_tx.subscribe(), audio_tx.subscribe());
-        let (keyframe, congestion) = (keyframe.clone(), congestion.clone());
+        let (video_tx, audio_tx) = (video_tx.clone(), audio_tx.clone());
+        let (keyframe, congestion, session_counter) = (keyframe.clone(), congestion.clone(), session_counter.clone());
         tokio::spawn(async move {
+            // A identidade foi provada no handshake TLS: só entra quem é membro da sala.
+            let deadline = tokio::time::Instant::now() + MEMBERSHIP_WAIT;
+            while !state.is_allowed(&remote) {
+                if tokio::time::Instant::now() >= deadline {
+                    conn.close(1u32.into(), b"nao autorizado");
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+
+            let session = session_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some((_, old)) = state.viewers.lock().unwrap().insert(remote, (session, conn.clone())) {
+                old.close(3u32.into(), b"substituido por nova conexao");
+            }
+            n.emit(Event::Viewers(state.viewer_ids()));
+
+            // Só agora entra na distribuição (antes, um não autorizado já faria a captura começar).
+            let (video_rx, audio_rx) = (video_tx.subscribe(), audio_tx.subscribe());
             let _ = serve_viewer(conn, video_rx, audio_rx, keyframe, congestion).await;
             {
                 let mut viewers = state.viewers.lock().unwrap();
@@ -505,12 +558,24 @@ async fn serve_viewer(
 
 // ───────────────────────────── assistir ─────────────────────────────
 
-pub async fn watch(endpoint: Endpoint, sharer: NodeId, volume: Arc<AtomicU32>, n: Notifier) -> Result<()> {
+/// Assiste a transmissão de `sharer`. Cada transmissão aberta (dá para ver várias ao mesmo
+/// tempo) roda numa chamada própria, com o próprio decodificador, áudio e estatísticas.
+pub async fn watch(endpoint: Endpoint, sharer: NodeId, volume: Arc<AtomicU32>, n: crate::StreamSink) -> Result<()> {
     n.status(tr("Connecting...", "Conectando..."));
     // Conectar pelo NodeId garante que do outro lado está quem tem a chave privada correspondente.
-    let conn = endpoint.connect(sharer, ALPN).await.context(
-        tr("couldn't connect. Has the person gone live and added your ID to their list?", "não foi possível conectar. A pessoa já iniciou a transmissão e colocou o seu ID na lista?"),
-    )?;
+    // Sem limite, uma conexão que não acha caminho (firewall, UDP bloqueado) fica
+    // "Conectando..." para sempre. Os membros da sala se veem pelo gossip, que pode passar
+    // por outra pessoa: ver o selo AO VIVO não garante que dá para conectar direto.
+    let conn = match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(sharer, ALPN)).await {
+        Ok(result) => result.context(tr("couldn't connect to this person. They may have just ended the stream.", "não foi possível conectar com essa pessoa. Ela pode ter acabado de encerrar a transmissão."))?,
+        Err(_) => bail!(
+            "{}",
+            tr(
+                "couldn't reach this person. A firewall or antivirus may be blocking tela on their computer or yours.",
+                "não foi possível alcançar essa pessoa. Um firewall ou antivírus pode estar bloqueando o tela no computador dela ou no seu."
+            )
+        ),
+    };
     n.status(tr("Connected. Waiting for the stream...", "Conectado. Aguardando a transmissão..."));
 
     // Contadores de quem assiste (painel "Stats").
@@ -530,20 +595,20 @@ pub async fn watch(endpoint: Endpoint, sharer: NodeId, volume: Arc<AtomicU32>, n
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 let (route, latency) = link_kind(&endpoint, sharer);
                 if route != LinkKind::Unknown {
-                    n.emit(Event::Link(route, latency));
+                    n.link(route, latency);
                 }
                 let secs = at.elapsed().as_secs_f32().max(0.1);
                 at = std::time::Instant::now();
                 let now = (load(&video_bytes), load(&audio_packets), load(&decode_stats.decoded), load(&decode_stats.decode_us));
                 let frames = now.2 - last.2;
-                n.emit(Event::WatchStats(WatchStats {
+                n.stats(WatchStats {
                     bitrate_bps: ((now.0 - last.0) as f32 * 8.0 / secs) as u32,
                     decode_fps: frames as f32 / secs,
                     decode_ms: if frames == 0 { 0.0 } else { (now.3 - last.3) as f32 / frames as f32 / 1000.0 },
                     rtt_ms: conn.rtt().as_millis() as u32,
                     route: (route != LinkKind::Unknown).then_some(route),
                     audio_pps: (now.1 - last.1) as f32 / secs,
-                }));
+                });
                 last = now;
             }
         }
@@ -569,7 +634,7 @@ pub async fn watch(endpoint: Endpoint, sharer: NodeId, volume: Arc<AtomicU32>, n
         let (packet_tx, packet_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
         let frames = n.clone();
         let decoder = tokio::task::spawn_blocking(move || {
-            video::decode_loop(packet_rx, decode_stats, |image| frames.emit(Event::Frame(image)))
+            video::decode_loop(packet_rx, decode_stats, |image| frames.frame(image))
         });
 
         let mut len_buf = [0u8; 4];
@@ -597,5 +662,127 @@ pub async fn watch(endpoint: Endpoint, sharer: NodeId, volume: Arc<AtomicU32>, n
         result = video_task => result,
         _ = audio_task => Ok(()),
         _ = link_task => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Transmissão de verdade (captura a tela deste PC) entre instâncias no mesmo processo:
+    /// um membro da sala recebe imagem; quem não é membro é recusado.
+    #[test]
+    #[ignore = "precisa de internet e de uma tela"]
+    fn membro_assiste_e_quem_nao_e_da_sala_e_recusado() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = eframe::egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let n = Notifier { tx, ctx };
+        let sink = |id: NodeId| crate::StreamSink { id, n: n.clone(), frame: Default::default() };
+
+        let net_a = rt.block_on(start_network()).unwrap();
+        let net_b = rt.block_on(start_network()).unwrap();
+        let net_c = rt.block_on(start_network()).unwrap();
+        let (id_a, id_b) = (net_a.endpoint.node_id(), net_b.endpoint.node_id());
+
+        // A transmite; só B é membro da sala.
+        let state = Arc::new(ShareState::default());
+        state.set_allowed(HashSet::from([id_b]));
+        let share = rt.spawn(share(net_a.clone(), state.clone(), AudioSource::Off, n.clone()));
+
+        let watch_b = sink(id_a);
+        let frame_b = watch_b.frame.clone();
+        let vol = Arc::new(AtomicU32::new(0f32.to_bits()));
+        let b = rt.spawn(watch(net_b.endpoint.clone(), id_a, vol.clone(), watch_b));
+        let watch_c = sink(id_a);
+        let frame_c = watch_c.frame.clone();
+        let c = rt.spawn(watch(net_c.endpoint.clone(), id_a, vol, watch_c));
+
+        let started = Instant::now();
+        let got_frame = loop {
+            if let Some(img) = &frame_b.lock().unwrap().image {
+                break Some(img.size);
+            }
+            if started.elapsed() > Duration::from_secs(40) {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let size = got_frame.expect("o membro da sala não recebeu nenhum frame");
+        println!("membro recebeu frame {}x{} em {:?}", size[0], size[1], started.elapsed());
+
+        // Quem não é membro: a conexão é fechada depois da espera pela presença (8 s).
+        let refused = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), c).await });
+        let result = refused.expect("quem não é membro não foi desconectado").unwrap();
+        assert!(result.is_err(), "quem não é membro deveria ter sido recusado");
+        assert!(frame_c.lock().unwrap().image.is_none(), "quem não é membro recebeu imagem");
+        println!("não membro recusado: {:#}", result.unwrap_err());
+
+        share.abort();
+        b.abort();
+    }
+}
+
+#[cfg(test)]
+mod memoria {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn private_mb() -> f64 {
+        let pid = std::process::id();
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &format!("(Get-Process -Id {pid}).PrivateMemorySize64")])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().unwrap_or(0.0) / 1e6
+    }
+
+    /// Transmite com um espectador por TELA_SEGUNDOS (padrão 60) e mostra a memória privada
+    /// do processo ao longo do tempo. TELA_AUDIO: system | mic | off.
+    #[test]
+    #[ignore = "diagnóstico manual: precisa de internet e de uma tela"]
+    fn memoria_de_quem_transmite() {
+        let secs: u64 = std::env::var("TELA_SEGUNDOS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+        let audio = match std::env::var("TELA_AUDIO").as_deref() {
+            Ok("off") => AudioSource::Off,
+            Ok("mic") => AudioSource::Microphone,
+            _ => AudioSource::System,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = eframe::egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let n = Notifier { tx, ctx };
+        let net_a = rt.block_on(start_network()).unwrap();
+        let net_b = rt.block_on(start_network()).unwrap();
+        let (id_a, id_b) = (net_a.endpoint.node_id(), net_b.endpoint.node_id());
+        let state = Arc::new(ShareState::default());
+        state.res.store(1, Ordering::Relaxed); // 1080p
+        state.fps.store(60, Ordering::Relaxed);
+        state.show_cursor.store(true, Ordering::Relaxed);
+        state.set_allowed(HashSet::from([id_b]));
+        let _share = rt.spawn(share(net_a.clone(), state.clone(), audio, n.clone()));
+        let sink = crate::StreamSink { id: id_a, n: n.clone(), frame: Default::default() };
+        let vol = Arc::new(AtomicU32::new(0f32.to_bits()));
+        let _watch = rt.spawn(watch(net_b.endpoint.clone(), id_a, vol, sink));
+
+        let start = Instant::now();
+        let mut samples = Vec::new();
+        while start.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_secs(5));
+            // A interface esvazia o canal de eventos; aqui o teste faz esse papel.
+            let mut last_stats = None;
+            while let Ok(ev) = rx.try_recv() {
+                if let crate::Event::ShareStats(s) = ev {
+                    last_stats = Some(s);
+                }
+            }
+            let mb = private_mb();
+            let enc = last_stats.map(|s| format!("{} · {:.0} fps · {}", s.encoder, s.encode_fps, s.audio)).unwrap_or_default();
+            println!("{:>4}s  {:>8.1} MB  {enc}", start.elapsed().as_secs(), mb);
+            samples.push(mb);
+        }
+        let growth = samples.last().unwrap() - samples[samples.len() / 3];
+        println!("crescimento nos últimos 2/3 do teste: {growth:.1} MB");
     }
 }
