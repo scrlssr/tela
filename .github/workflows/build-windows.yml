@@ -15,11 +15,11 @@ jobs:
       # Caches compiled crates so later builds take ~1-2 min instead of ~10
       - uses: Swatinem/rust-cache@v2
 
+      # Flags (static C runtime, delay-loaded Media Foundation) come from .cargo/config.toml.
+      # Don't set RUSTFLAGS here: it replaces that file's rustflags entirely, and the
+      # release exe would ship without /DELAYLOAD:mfplat.dll.
       - name: Build
         run: cargo build --release
-        env:
-          # Static C runtime: a single tela.exe with no extra DLLs needed
-          RUSTFLAGS: -C target-feature=+crt-static
 
       - uses: actions/upload-artifact@v4
         with:
