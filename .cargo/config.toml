@@ -1,7 +1,9 @@
 [target.x86_64-pc-windows-msvc]
 # crt-static: o .exe não depende do Visual C++ Redistributable.
 # DELAYLOAD: o Media Foundation (encoder na GPU) só é carregado se existir no PC.
-rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DELAYLOAD:mfplat.dll", "-C", "link-arg=delayimp.lib"]
+# /IGNORE:4199: estas flags valem também para o build.rs, que não usa o mfplat.dll
+# (lá o aviso "DELAYLOAD ignorado" é esperado e inofensivo).
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DELAYLOAD:mfplat.dll", "-C", "link-arg=delayimp.lib", "-C", "link-arg=/IGNORE:4199"]
 
 [env]
 # A libopus empacotada usa um cmake_minimum_required antigo, recusado pelo CMake 4.
